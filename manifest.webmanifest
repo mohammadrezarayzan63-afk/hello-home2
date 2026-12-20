@@ -1,0 +1,13 @@
+{
+  "id": "./",
+  "name": "خانه هوشمند دلتا",
+  "short_name": "دلتا",
+  "description": "کنترل محلی و اینترنتی خانه هوشمند دلتا",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#080b0d",
+  "theme_color": "#153f36"
+}
