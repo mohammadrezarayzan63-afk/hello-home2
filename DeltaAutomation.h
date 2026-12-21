@@ -159,7 +159,7 @@ void serviceTimers(){
   const bool scenarioOwns=scenarioBaselineValid;
   bool changed=false,moduleChanged[RF_MODULE_COUNT]={false,false,false,false,false};
   for(int i=0;i<LIGHT_COUNT;i++){
-    if(!scheduleLightState[i]&&!scheduleLightOverride[i]&&lightTimerEnd[i]&&now>=lightTimerEnd[i]){
+    if(lightTimerEnd[i]&&now>=lightTimerEnd[i]){
       lightTimerEnd[i]=0;
       if(scenarioOwns){
         // The scenario keeps the physical output until it is released, but an

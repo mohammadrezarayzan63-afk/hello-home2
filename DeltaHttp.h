@@ -310,11 +310,11 @@ bool applyScenarioById(const String& id,bool enable){
   JsonObject target;
   for(JsonObject x:arr){const char* sid=x["id"]|"";if(sid&&id==sid){target=x;break;}}
   if(target.isNull())return false;
-  if(enable&&target["enabled"]==true)return true;
+  if(enable&&target["enabled"]==true&&scenarioBaselineValid&&scenarioIdIsActive(id))return true;
   // Disabling is intentionally idempotent. The phone may hold a stale
   // enabled flag after a reconnect; an already-disabled scene is success,
   // not a rejected command that leaves the UI appearing permanently active.
-  if(!enable&&target["enabled"]!=true)return true;
+  if(!enable&&target["enabled"]!=true&&!scenarioIdIsActive(id))return true;
 
   // Snapshot all mutable state before changing either configuration or outputs.
   bool oldLights[8],oldBaseLights[8],oldScheduleLights[8],oldScheduleOverrides[8];
@@ -379,6 +379,11 @@ bool applyScenarioById(const String& id,bool enable){
   sendAllLightModules(true);setCooling(coolingMode,false);setPump(pumpOn,false);return true;
 }
 
+// Count UTF-8 code points rather than bytes for Persian light names.
+size_t deltaUtf8NameLength(const String& value){
+  size_t n=0;for(size_t i=0;i<value.length();i++)if(((uint8_t)value[i]&0xC0)!=0x80)n++;return n;
+}
+
 struct DeltaCommandReplayEntry { String id; String response; uint32_t savedAt=0; };
 static DeltaCommandReplayEntry deltaCommandReplay[16];
 static uint8_t deltaCommandReplayNext=0;
@@ -397,7 +402,7 @@ void handleCommand(){
   if((type=="set_wifi"||type=="wifi_setup_done")&&!wifiPrefsReady){server.send(503,"application/json","{\"ok\":false,\"error\":\"wifi_nvs_unavailable\"}");return;}
   if(type=="set_light_name"){
     int i=q["index"]|-1;String candidate=q["name"]|"";candidate.trim();
-    if(i>=0&&i<LIGHT_COUNT&&candidate.length()>0&&candidate.length()<=28){
+    if(i>=0&&i<LIGHT_COUNT&&candidate.length()>0&&candidate.length()<=112 && deltaUtf8NameLength(candidate)<=28){
       String oldName=lightName[i];String key="sh_light_"+String(i),oldRaw=getConfigString(key);bool had=configStore.containsKey(key);
       lightName[i]=candidate;
       // Do not acknowledge a rename unless both the per-light configuration
@@ -424,24 +429,27 @@ void handleCommand(){
       }
       bool oldOn=lightOn[i],oldOverride=scheduleLightOverride[i],oldScheduleState=scheduleLightState[i];
       uint64_t oldTimer=lightTimerEnd[i];String oldName=lightName[i],lightScheduleKey="sh_light_schedules_"+String(i),oldSchedule=getConfigString(lightScheduleKey);bool hadSchedule=configStore.containsKey(lightScheduleKey);
-      // A manual command owns the output until any existing schedule window
-      // ends. This prevents a stale schedule evaluator from undoing the tap.
-      lightTimerEnd[i]=0;scheduleLightOverride[i]=true;scheduleLightState[i]=false;
-      if(fsReady&&!removeConfigKeyWithTombstone(lightScheduleKey)){
-        // Keep the manual output responsive even if schedule metadata cannot
-        // be committed right now; retry persistence through runtimeDirty.
-        configStore.remove(lightScheduleKey.c_str());configStore.garbageCollect();runtimeDirty=true;
-      }else if(!fsReady){runtimeDirty=true;}
-      if(q["name"].is<const char*>()){String candidate=q["name"].as<String>();candidate.trim();if(candidate.length()>0)lightName[i]=candidate.substring(0,28);}
+      // Manual control overrides the current interval, without deleting future schedules.
+      scheduleLightOverride[i]=scheduleLightState[i];
+      // Names are changed only by set_light_name; stale control tiles must not overwrite them.
       ok=applyLight(i,requested,true,true);
       if(!ok){
         lightOn[i]=oldOn;lightTimerEnd[i]=oldTimer;scheduleLightOverride[i]=oldOverride;scheduleLightState[i]=oldScheduleState;lightName[i]=oldName;
-        restoreConfigStoreKey(lightScheduleKey,hadSchedule,oldSchedule);
+
         saveLightConfig(i);if(!saveRuntime())runtimeDirty=true;sendLight(i,oldOn,true);
       }
     }
   }
-  else if(type=="start_light_timer"){int i=q["index"]|-1;uint32_t sec=q["durationSec"]|0U;uint64_t now=nowEpoch();if(i>=0&&i<LIGHT_COUNT&&sec>0&&sec<=86400&&now){if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}String key="sh_light_schedules_"+String(i),oldSchedule=getConfigString(key);bool hadSchedule=configStore.containsKey(key),oldState=scheduleLightState[i],oldOverride=scheduleLightOverride[i],oldOn=lightOn[i];uint64_t oldEnd=lightTimerEnd[i];if(!removeConfigKeyWithTombstone(key)){if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json","{\"ok\":false,\"error\":\"tombstone_write_failed\"}");return;}scheduleLightState[i]=false;scheduleLightOverride[i]=false;lightOn[i]=true;lightTimerEnd[i]=now+sec;if(saveRuntime()){sendLight(i,true,true);ok=true;}else{restoreConfigStoreKey(key,hadSchedule,oldSchedule);saveConfigStore();scheduleLightState[i]=oldState;scheduleLightOverride[i]=oldOverride;lightOn[i]=oldOn;lightTimerEnd[i]=oldEnd;saveRuntime();}}}
+  else if(type=="start_light_timer"){
+    int i=q["index"]|-1;uint32_t sec=q["durationSec"]|0U;uint64_t now=nowEpoch();
+    if(i>=0&&i<LIGHT_COUNT&&sec>0&&sec<=86400&&now){
+      if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}
+      bool oldOverride=scheduleLightOverride[i],oldOn=lightOn[i];uint64_t oldEnd=lightTimerEnd[i];
+      scheduleLightOverride[i]=scheduleLightState[i];lightOn[i]=true;lightTimerEnd[i]=now+sec;
+      if(saveRuntime()){sendLight(i,true,true);ok=true;}
+      else{scheduleLightOverride[i]=oldOverride;lightOn[i]=oldOn;lightTimerEnd[i]=oldEnd;}
+    }
+  }
   else if(type=="cancel_light_timer"){int i=q["index"]|-1;if(i>=0&&i<LIGHT_COUNT){uint64_t old=lightTimerEnd[i];lightTimerEnd[i]=0;if(saveRuntime())ok=true;else lightTimerEnd[i]=old;}}
   else if(type=="set_cooling"){
     String mode=q["mode"]|"";
