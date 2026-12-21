@@ -169,7 +169,7 @@ void serviceKeys(){
       if(fsReady){
         if(!removeConfigKeysWithTombstones(keys,2)){
           configStore.remove(keys[0].c_str());configStore.remove(keys[1].c_str());
-          configStore.garbageCollect();runtimeDirty=true;
+          compactConfigStore();runtimeDirty=true;
         }
       }else{
         autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=false;runtimeDirty=true;

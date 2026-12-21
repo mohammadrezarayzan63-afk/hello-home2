@@ -121,6 +121,7 @@ bool releaseScenarioForManualCommand(){
     configStore["sh_scenarios_v2"]=out;
   }
   scenarioBaselineValid=false;scenarioBaselineManualOverride=false;scenarioBaselinePump=false;activeScenarioId="";
+  d=DynamicJsonDocument(0);
   if(!saveRuntime()){rollbackPendingScenarioRelease();return false;}
   return true;
 }
@@ -149,6 +150,7 @@ bool restoreScenarioIfDeleted(){
     String cm=scene["cooling"]|"keep";if(cm=="off"||cm=="slow"||cm=="fast"){coolingMode=cm;manualCoolingOverride=true;pumpOn=(cm!="off");}
   }
   if(!any){scenarioBaselineValid=false;scenarioBaselineManualOverride=false;scenarioBaselinePump=false;activeScenarioId="";manualCoolingOverride=oldBaseManual;pumpOn=(coolingMode!="off")?true:oldBasePump;}
+  d=DynamicJsonDocument(0);
   if(!saveRuntime()){
     for(int i=0;i<8;i++){lightOn[i]=oldLights[i];lightTimerEnd[i]=oldTimers[i];scenarioBaselineLights[i]=oldBaseLights[i];scheduleLightState[i]=oldScheduleLights[i];scheduleLightOverride[i]=oldScheduleOverrides[i];}
     coolingMode=oldCool;pumpOn=oldPump;manualCoolingOverride=oldManual;scenarioBaselineValid=oldBaseValid;scenarioBaselineCooling=oldBaseCool;scenarioBaselineManualOverride=oldBaseManual;scenarioBaselinePump=oldBasePump;activeScenarioId=oldIds;scheduleCoolState=oldScheduleCool;scheduleCoolOverride=oldScheduleCoolOverride;return false;
@@ -156,29 +158,42 @@ bool restoreScenarioIfDeleted(){
   sendAllLightModules(true);setCooling(coolingMode,false);setPump(pumpOn,false);return true;
 }
 void handleConfig(){
+  deltaStoreError="none";
   DynamicJsonDocument req(24000);
   if(deserializeJson(req,server.arg("plain"))||!req.is<JsonObject>()||!req["key"].is<const char*>()){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_config\"}");return;}
   String key=req["key"].as<String>();
   if(!fsReady){server.send(503,"application/json","{\"ok\":false,\"error\":\"storage_unavailable\"}");return;}
   if(key.length()==0||key.length()>64||!key.startsWith("sh_")||key=="sh_deleted_keys"){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_key\"}");return;}
+  if(key.startsWith("sh_light_") && key.length()==10 && key[9]>='0' && key[9]<'0'+LIGHT_COUNT){
+    server.send(409,"application/json","{\"ok\":false,\"error\":\"use_light_command\"}");return;
+  }
   bool had=configStore.containsKey(key);String previous=getConfigString(key);
   bool hadDeletedKeys=configStore.containsKey("sh_deleted_keys");String oldDeletedKeys=getConfigString("sh_deleted_keys");
+  const bool deleted=req["deleted"]==true;
   String value;bool committed=false;
-  if(req["deleted"]!=true){
+  if(!deleted){
     if(!req["value"].is<const char*>()){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_value\"}");return;}
     value=req["value"].as<String>();
     if(value.length()>CONFIG_LIMIT){server.send(413,"application/json","{\"ok\":false,\"error\":\"value_too_large\"}");return;}
+    // A repeated browser sync must not re-apply an already active scenario or
+    // rewrite runtime state. The existing durable value is already confirmed.
+    if(had && previous==value){server.send(200,"application/json","{\"ok\":true,\"saved\":true}");return;}
+    req=DynamicJsonDocument(0); // value is owned; free request pool before scenario restoration
     committed=writeConfigKeyAndClearTombstone(key,value);
-  }else committed=removeConfigKeyWithTombstone(key);
+  }else {req=DynamicJsonDocument(0);committed=removeConfigKeyWithTombstone(key);}
   if(!committed){
-    server.send(507,"application/json","{\"ok\":false,\"error\":\"config_transaction_failed\"}");return;
+    Serial.printf("[CONFIG] transaction failed key=%s deleted=%d\n",key.c_str(),deleted);
+    String err=String("C_")+deltaStoreError;
+    server.send(507,"application/json",String("{\"ok\":false,\"error\":\"")+err+"\"}");return;
   }
-  if(key.startsWith("sh_light_")){String suffix=key.substring(9);if(suffix.length()==1&&suffix[0]>='0'&&suffix[0]<='5'){int i=suffix.toInt();String raw=getConfigString(key);DynamicJsonDocument ld(1024);if(!deserializeJson(ld,raw)){String oldName=lightName[i];bool oldOn=lightOn[i];if(ld["name"].is<const char*>())lightName[i]=ld["name"].as<String>();bool outputChanged=false;if(ld["on"].is<bool>()&&lightOn[i]!=ld["on"].as<bool>()){lightOn[i]=ld["on"].as<bool>();outputChanged=true;}if(!saveRuntime()){lightName[i]=oldName;lightOn[i]=oldOn;restoreConfigStoreKey(key,had,previous);restoreConfigStoreKey("sh_deleted_keys",hadDeletedKeys,oldDeletedKeys);saveConfigStore();server.send(507,"application/json","{\"ok\":false,\"error\":\"runtime_write_failed\"}");return;}if(outputChanged)sendLight(i,lightOn[i],true);}}}
+  // Light state and names are owned by explicit commands, never by a stale
+  // browser config snapshot. Reject legacy light writes rather than replaying
+  // an old ON/OFF state over a newer physical command.
   // A newly saved weekly light schedule replaces the countdown/override for
   // that same lamp. It is a user command, so an active scenario is released.
-  if(req["deleted"]!=true&&key.startsWith("sh_light_schedules_")){
+  if(!deleted&&key.startsWith("sh_light_schedules_")){
     String suffix=key.substring(String("sh_light_schedules_").length());
-    if(suffix.length()==1&&suffix[0]>='0'&&suffix[0]<='5'){
+    if(suffix.length()==1&&suffix[0]>='0'&&suffix[0]<'0'+LIGHT_COUNT){
       int i=suffix.toInt();uint64_t oldTimer=lightTimerEnd[i];bool oldOverride=scheduleLightOverride[i];
       if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){
         restoreConfigStoreKey(key,had,previous);restoreConfigStoreKey("sh_deleted_keys",hadDeletedKeys,oldDeletedKeys);saveConfigStore();
@@ -196,7 +211,7 @@ void handleConfig(){
   }
   // A newly saved cooler schedule supersedes the old cooler timer/repeat and
   // active temperature rule, then takes ownership on its next evaluation.
-  if(req["deleted"]!=true&&key=="sh_cool_schedules"){
+  if(!deleted&&key=="sh_cool_schedules"){
     uint64_t oldTimer=coolingTimerEnd,oldRepeatEnd=repeatPhaseEnd;
     bool oldRepeat=repeatEnabled,oldManual=manualCoolingOverride,oldAuto=autoEnabled,oldScheduleOverride=scheduleCoolOverride;
     String oldAutoId=autoActiveId,oldAutoConfig=getConfigString("sh_auto_cooling");bool hadAutoConfig=configStore.containsKey("sh_auto_cooling");
@@ -302,14 +317,16 @@ void handleTime(){
   timezoneOffsetMinutes=offset;timeValid=true;timeSource="phone";tempInvalidSince=0;
   server.send(200,"application/json","{\"ok\":true,\"source\":\"phone\",\"timezoneSaved\":true}");
 }
+static const char* scenarioFailure="S200";
 bool applyScenarioById(const String& id,bool enable){
+  scenarioFailure="S201";
   if(!fsReady||!id.length()||id.length()>80)return false;
-  String raw=getConfigString("sh_scenarios_v2");if(!raw.length())return false;
-  DynamicJsonDocument doc(24000);if(deserializeJson(doc,raw)||!doc.is<JsonArray>())return false;
+  String raw=getConfigString("sh_scenarios_v2");scenarioFailure="S202";if(!raw.length())return false;
+  DynamicJsonDocument doc(24000);scenarioFailure="S203";if(deserializeJson(doc,raw)||!doc.is<JsonArray>())return false;
   JsonArray arr=doc.as<JsonArray>();if(arr.size()==0)return false;
   JsonObject target;
   for(JsonObject x:arr){const char* sid=x["id"]|"";if(sid&&id==sid){target=x;break;}}
-  if(target.isNull())return false;
+  scenarioFailure="S204";if(target.isNull())return false;
   if(enable&&target["enabled"]==true&&scenarioBaselineValid&&scenarioIdIsActive(id))return true;
   // Disabling is intentionally idempotent. The phone may hold a stale
   // enabled flag after a reconnect; an already-disabled scene is success,
@@ -334,8 +351,9 @@ bool applyScenarioById(const String& id,bool enable){
   if(enable){
     target["enabled"]=true;target.remove("_restore");JsonObject restore=target.createNestedObject("_restore");restore["version"]=6;
   }else{target["enabled"]=false;target.remove("_restore");}
-  String next;serializeJson(doc,next);
-  if(!configStoreCanFit("sh_scenarios_v2",next))return false;
+  scenarioFailure="S205";if(doc.overflowed())return false;
+  String next;if(!next.reserve(measureJson(doc))||serializeJson(doc,next)!=measureJson(doc))return false;
+  scenarioFailure="S206";if(!configStoreCanFit("sh_scenarios_v2",next))return false;
   if(enable&&!scenarioBaselineValid){
     for(int i=0;i<8;i++)scenarioBaselineLights[i]=lightOn[i];
     scenarioBaselineCooling=coolingMode;scenarioBaselineManualOverride=manualCoolingOverride;scenarioBaselinePump=pumpOn;scenarioBaselineValid=true;
@@ -364,11 +382,15 @@ bool applyScenarioById(const String& id,bool enable){
     scenarioBaselineValid=false;scenarioBaselineManualOverride=false;scenarioBaselinePump=false;activeScenarioId="";
     manualCoolingOverride=oldBaseManual;pumpOn=(coolingMode!="off")?true:oldBasePump;
   }
+  // All scene data needed for output composition is now copied into next.
+  // Release the 24 KB parse pool before saveRuntime allocates its own documents.
+  doc=DynamicJsonDocument(0);
   // Scenarios temporarily own the outputs. Countdown deadlines continue to
   // advance against the saved baseline; weekly schedules and temperature
   // automation remain stored and resume when scenario ownership ends.
   configStore["sh_scenarios_v2"]=next;
-  if(!saveRuntime()){
+  scenarioFailure="S207";
+  if(configStore.overflowed() || !saveRuntime()){
     for(int i=0;i<8;i++){lightOn[i]=oldLights[i];lightTimerEnd[i]=oldLightTimers[i];scenarioBaselineLights[i]=oldBaseLights[i];scheduleLightState[i]=oldScheduleLights[i];scheduleLightOverride[i]=oldScheduleOverrides[i];}
     coolingMode=oldCool;pumpOn=oldPump;coolingTimerEnd=oldCoolingTimer;repeatEnabled=oldRepeatEnabled;repeatPhaseEnd=oldRepeatEnd;
     scenarioBaselineValid=oldBaseValid;scenarioBaselineCooling=oldBaseCool;scenarioBaselineManualOverride=oldBaseManual;scenarioBaselinePump=oldBasePump;manualCoolingOverride=oldManual;activeScenarioId=oldIds;autoEnabled=oldAutoEnabled;autoActiveId=oldAutoActiveId;scheduleCoolState=oldScheduleCool;scheduleCoolOverride=oldScheduleCoolOverride;
@@ -389,7 +411,7 @@ static DeltaCommandReplayEntry deltaCommandReplay[16];
 static uint8_t deltaCommandReplayNext=0;
 
 void handleCommand(){
-  DynamicJsonDocument q(16000);if(deserializeJson(q,server.arg("plain"))||!q.is<JsonObject>()){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_json\"}");return;}
+  DynamicJsonDocument q(2048);if(deserializeJson(q,server.arg("plain"))||!q.is<JsonObject>()){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_json\"}");return;}
   String requestId=q["_rid"]|"";
   if(requestId.length()>=12&&requestId.length()<=80){
     const uint32_t now=millis();
@@ -403,15 +425,18 @@ void handleCommand(){
   if(type=="set_light_name"){
     int i=q["index"]|-1;String candidate=q["name"]|"";candidate.trim();
     if(i>=0&&i<LIGHT_COUNT&&candidate.length()>0&&candidate.length()<=112 && deltaUtf8NameLength(candidate)<=28){
-      String oldName=lightName[i];String key="sh_light_"+String(i),oldRaw=getConfigString(key);bool had=configStore.containsKey(key);
-      lightName[i]=candidate;
-      // Do not acknowledge a rename unless both the per-light configuration
-      // record and the runtime snapshot (the boot-time source of truth) commit.
-      if(saveLightConfig(i)&&saveRuntime())ok=true;
+      // Runtime is the authoritative boot-time source for names. Commit the
+      // rename once, rather than committing a second, independent light record.
+      // No relay or scenario state is changed by a rename.
+      String oldName=lightName[i];
+      if(candidate==oldName){ok=true;}
       else{
-        lightName[i]=oldName;restoreConfigStoreKey(key,had,oldRaw);
-        saveConfigStore();saveRuntime();
-        server.send(507,"application/json","{\"ok\":false,\"error\":\"light_name_save_failed\"}");return;
+        lightName[i]=candidate;
+        if(saveLightNames())ok=true;
+        else{
+          lightName[i]=oldName;
+          server.send(507,"application/json","{\"ok\":false,\"error\":\"light_name_save_failed\"}");return;
+        }
       }
     }
   }
@@ -441,13 +466,15 @@ void handleCommand(){
     }
   }
   else if(type=="start_light_timer"){
-    int i=q["index"]|-1;uint32_t sec=q["durationSec"]|0U;uint64_t now=nowEpoch();
+    int i=q["index"]|-1;uint32_t sec=q["durationSec"]|0U;uint64_t now=nowEpoch();q=DynamicJsonDocument(0);
+    if(i<0||i>=LIGHT_COUNT||sec==0||sec>86400){server.send(400,"application/json","{\"ok\":false,\"error\":\"T201\"}");return;}
+    if(!now){server.send(409,"application/json","{\"ok\":false,\"error\":\"T202\"}");return;}
     if(i>=0&&i<LIGHT_COUNT&&sec>0&&sec<=86400&&now){
-      if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}
+      if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"T203\"}");return;}
       bool oldOverride=scheduleLightOverride[i],oldOn=lightOn[i];uint64_t oldEnd=lightTimerEnd[i];
       scheduleLightOverride[i]=scheduleLightState[i];lightOn[i]=true;lightTimerEnd[i]=now+sec;
-      if(saveRuntime()){sendLight(i,true,true);ok=true;}
-      else{scheduleLightOverride[i]=oldOverride;lightOn[i]=oldOn;lightTimerEnd[i]=oldEnd;}
+      if(saveRuntime()){sendLight(i,true,true);commitPendingScenarioRelease();ok=true;}
+      else{const String failure=deltaStoreError;scheduleLightOverride[i]=oldOverride;lightOn[i]=oldOn;lightTimerEnd[i]=oldEnd;if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json",String("{\"ok\":false,\"error\":\"T204_")+failure+"\"}");return;}
     }
   }
   else if(type=="cancel_light_timer"){int i=q["index"]|-1;if(i>=0&&i<LIGHT_COUNT){uint64_t old=lightTimerEnd[i];lightTimerEnd[i]=0;if(saveRuntime())ok=true;else lightTimerEnd[i]=old;}}
@@ -472,7 +499,7 @@ void handleCommand(){
         if(!removeConfigKeysWithTombstones(keys,2)){
           // Manual relay operation has priority over persistence of automation
           // metadata. Remove stale in-RAM entries and retry saving later.
-          configStore.remove(keys[0].c_str());configStore.remove(keys[1].c_str());configStore.garbageCollect();runtimeDirty=true;
+          configStore.remove(keys[0].c_str());configStore.remove(keys[1].c_str());compactConfigStore();runtimeDirty=true;
         }
         coolingTimerEnd=0;repeatEnabled=false;repeatPhaseEnd=0;manualCoolingOverride=true;autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;
       }
@@ -484,9 +511,9 @@ void handleCommand(){
       }
     }
   }
-  else if(type=="start_cooling_timer"){uint32_t sec=q["durationSec"]|0U;String mode=q["mode"]|"slow";uint64_t now=nowEpoch();if(sec&&sec<=86400&&now&&(mode=="slow"||mode=="fast")){if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}String oldSchedule=getConfigString("sh_cool_schedules"),oldAutoConfig=getConfigString("sh_auto_cooling"),oldMode=coolingMode;bool hadSchedule=configStore.containsKey("sh_cool_schedules"),hadAutoConfig=configStore.containsKey("sh_auto_cooling");uint64_t old=coolingTimerEnd,oldRepeatEnd=repeatPhaseEnd;bool oldO=manualCoolingOverride,oldRepeat=repeatEnabled,oldAuto=autoEnabled,oldPump=pumpOn,oldScheduleState=scheduleCoolState,oldScheduleOverride=scheduleCoolOverride;String oldAutoId=autoActiveId;String keys[2]={"sh_cool_schedules","sh_auto_cooling"};if(!removeConfigKeysWithTombstones(keys,2)){if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json","{\"ok\":false,\"error\":\"tombstone_write_failed\"}");return;}autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;coolingTimerEnd=now+sec;repeatEnabled=false;repeatPhaseEnd=0;manualCoolingOverride=true;if(setCooling(mode,true))ok=true;else{restoreConfigStoreKey("sh_cool_schedules",hadSchedule,oldSchedule);restoreConfigStoreKey("sh_auto_cooling",hadAutoConfig,oldAutoConfig);saveConfigStore();coolingTimerEnd=old;repeatEnabled=oldRepeat;repeatPhaseEnd=oldRepeatEnd;manualCoolingOverride=oldO;autoEnabled=oldAuto;autoActiveId=oldAutoId;scheduleCoolState=oldScheduleState;scheduleCoolOverride=oldScheduleOverride;setCooling(oldMode,false);pumpOn=oldPump;writeRelay(PUMP_PIN,oldPump);saveRuntime();}}}
+  else if(type=="start_cooling_timer"){uint32_t sec=q["durationSec"]|0U;String mode=q["mode"]|"slow";uint64_t now=nowEpoch();q=DynamicJsonDocument(0);if(sec&&sec<=86400&&now&&(mode=="slow"||mode=="fast")){if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}String oldSchedule=getConfigString("sh_cool_schedules"),oldAutoConfig=getConfigString("sh_auto_cooling"),oldMode=coolingMode;bool hadSchedule=configStore.containsKey("sh_cool_schedules"),hadAutoConfig=configStore.containsKey("sh_auto_cooling");uint64_t old=coolingTimerEnd,oldRepeatEnd=repeatPhaseEnd;bool oldO=manualCoolingOverride,oldRepeat=repeatEnabled,oldAuto=autoEnabled,oldPump=pumpOn,oldScheduleState=scheduleCoolState,oldScheduleOverride=scheduleCoolOverride;String oldAutoId=autoActiveId;String keys[2]={"sh_cool_schedules","sh_auto_cooling"};if(!removeConfigKeysWithTombstones(keys,2)){if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json","{\"ok\":false,\"error\":\"tombstone_write_failed\"}");return;}autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;coolingTimerEnd=now+sec;repeatEnabled=false;repeatPhaseEnd=0;manualCoolingOverride=true;if(setCooling(mode,true))ok=true;else{restoreConfigStoreKey("sh_cool_schedules",hadSchedule,oldSchedule);restoreConfigStoreKey("sh_auto_cooling",hadAutoConfig,oldAutoConfig);saveConfigStore();coolingTimerEnd=old;repeatEnabled=oldRepeat;repeatPhaseEnd=oldRepeatEnd;manualCoolingOverride=oldO;autoEnabled=oldAuto;autoActiveId=oldAutoId;scheduleCoolState=oldScheduleState;scheduleCoolOverride=oldScheduleOverride;setCooling(oldMode,false);pumpOn=oldPump;writeRelay(PUMP_PIN,oldPump);saveRuntime();}}}
   else if(type=="cancel_cooling_timer"){uint64_t old=coolingTimerEnd;coolingTimerEnd=0;if(saveRuntime())ok=true;else coolingTimerEnd=old;}
-  else if(type=="start_cooling_repeat"){uint32_t a=q["onDurationSec"]|0U,b=q["offDurationSec"]|0U;String mode=q["mode"]|"slow";uint64_t now=nowEpoch();if(a&&b&&a<=86400&&b<=86400&&now&&(mode=="slow"||mode=="fast")){if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}String oldSchedule=getConfigString("sh_cool_schedules"),oldAutoConfig=getConfigString("sh_auto_cooling"),oldCool=coolingMode;bool hadSchedule=configStore.containsKey("sh_cool_schedules"),hadAutoConfig=configStore.containsKey("sh_auto_cooling");uint32_t oldOn=repeatOnSec,oldOff=repeatOffSec;String oldMode=repeatMode,oldPhase=repeatPhase;uint64_t oldEnd=repeatPhaseEnd,oldTimer=coolingTimerEnd;bool oldEnabled=repeatEnabled,oldOverride=manualCoolingOverride,oldAuto=autoEnabled,oldPump=pumpOn,oldScheduleState=scheduleCoolState,oldScheduleOverride=scheduleCoolOverride;String oldAutoId=autoActiveId;String keys[2]={"sh_cool_schedules","sh_auto_cooling"};if(!removeConfigKeysWithTombstones(keys,2)){if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json","{\"ok\":false,\"error\":\"tombstone_write_failed\"}");return;}autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;repeatOnSec=a;repeatOffSec=b;repeatMode=mode;repeatPhase="on";repeatPhaseEnd=now+a;repeatEnabled=true;coolingTimerEnd=0;manualCoolingOverride=true;if(setCooling(mode,true))ok=true;else{restoreConfigStoreKey("sh_cool_schedules",hadSchedule,oldSchedule);restoreConfigStoreKey("sh_auto_cooling",hadAutoConfig,oldAutoConfig);saveConfigStore();repeatOnSec=oldOn;repeatOffSec=oldOff;repeatMode=oldMode;repeatPhase=oldPhase;repeatPhaseEnd=oldEnd;repeatEnabled=oldEnabled;coolingTimerEnd=oldTimer;manualCoolingOverride=oldOverride;autoEnabled=oldAuto;autoActiveId=oldAutoId;scheduleCoolState=oldScheduleState;scheduleCoolOverride=oldScheduleOverride;setCooling(oldCool,false);pumpOn=oldPump;writeRelay(PUMP_PIN,oldPump);saveRuntime();}}}
+  else if(type=="start_cooling_repeat"){uint32_t a=q["onDurationSec"]|0U,b=q["offDurationSec"]|0U;String mode=q["mode"]|"slow";uint64_t now=nowEpoch();q=DynamicJsonDocument(0);if(a&&b&&a<=86400&&b<=86400&&now&&(mode=="slow"||mode=="fast")){if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}String oldSchedule=getConfigString("sh_cool_schedules"),oldAutoConfig=getConfigString("sh_auto_cooling"),oldCool=coolingMode;bool hadSchedule=configStore.containsKey("sh_cool_schedules"),hadAutoConfig=configStore.containsKey("sh_auto_cooling");uint32_t oldOn=repeatOnSec,oldOff=repeatOffSec;String oldMode=repeatMode,oldPhase=repeatPhase;uint64_t oldEnd=repeatPhaseEnd,oldTimer=coolingTimerEnd;bool oldEnabled=repeatEnabled,oldOverride=manualCoolingOverride,oldAuto=autoEnabled,oldPump=pumpOn,oldScheduleState=scheduleCoolState,oldScheduleOverride=scheduleCoolOverride;String oldAutoId=autoActiveId;String keys[2]={"sh_cool_schedules","sh_auto_cooling"};if(!removeConfigKeysWithTombstones(keys,2)){if(scenarioReleasePending)rollbackPendingScenarioRelease();server.send(507,"application/json","{\"ok\":false,\"error\":\"tombstone_write_failed\"}");return;}autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;repeatOnSec=a;repeatOffSec=b;repeatMode=mode;repeatPhase="on";repeatPhaseEnd=now+a;repeatEnabled=true;coolingTimerEnd=0;manualCoolingOverride=true;if(setCooling(mode,true))ok=true;else{restoreConfigStoreKey("sh_cool_schedules",hadSchedule,oldSchedule);restoreConfigStoreKey("sh_auto_cooling",hadAutoConfig,oldAutoConfig);saveConfigStore();repeatOnSec=oldOn;repeatOffSec=oldOff;repeatMode=oldMode;repeatPhase=oldPhase;repeatPhaseEnd=oldEnd;repeatEnabled=oldEnabled;coolingTimerEnd=oldTimer;manualCoolingOverride=oldOverride;autoEnabled=oldAuto;autoActiveId=oldAutoId;scheduleCoolState=oldScheduleState;scheduleCoolOverride=oldScheduleOverride;setCooling(oldCool,false);pumpOn=oldPump;writeRelay(PUMP_PIN,oldPump);saveRuntime();}}}
   else if(type=="cancel_cooling_repeat"){
     if(scenarioBaselineValid&&!releaseScenarioForManualCommand()){server.send(507,"application/json","{\"ok\":false,\"error\":\"scenario_release_failed\"}");return;}
     bool old=repeatEnabled,oldAuto=autoEnabled;uint64_t oldEnd=repeatPhaseEnd,oldTimer=coolingTimerEnd;
@@ -511,8 +538,10 @@ void handleCommand(){
     manualCoolingOverride=true;coolingTimerEnd=0;repeatEnabled=false;repeatPhaseEnd=0;autoEnabled=false;autoActiveId="";scheduleCoolState=false;scheduleCoolOverride=true;
     ok=setPump(requested,true);if(!ok){pumpOn=oldPump;manualCoolingOverride=oldManual;autoEnabled=oldAuto;autoActiveId=oldAutoId;scheduleCoolState=oldScheduleState;scheduleCoolOverride=oldScheduleOverride;coolingTimerEnd=oldTimer;repeatEnabled=oldRepeat;repeatPhaseEnd=oldRepeatEnd;restoreConfigStoreKey("sh_cool_schedules",hadSchedule,oldSchedule);restoreConfigStoreKey("sh_auto_cooling",hadAutoConfig,oldAutoConfig);saveConfigStore();saveRuntime();setPump(oldPump,false);}
   }
-  else if(type=="apply_scenario"){String id=q["id"]|"";ok=applyScenarioById(id,true);}
-  else if(type=="disable_scenario"){String id=q["id"]|"";ok=applyScenarioById(id,false);}
+  else if(type=="apply_scenario"||type=="disable_scenario"){
+    String id=q["id"]|"";q=DynamicJsonDocument(0);ok=applyScenarioById(id,type=="apply_scenario");
+    if(!ok){String error=String("{\"ok\":false,\"error\":\"")+scenarioFailure+"\"}";server.send(409,"application/json",error);return;}
+  }
   else if(type=="set_api_password"){
     // Installer rotates the shared factory API password to a cryptographically
     // random 256-bit per-device secret before creating the customer pairing link.

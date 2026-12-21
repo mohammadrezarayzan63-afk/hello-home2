@@ -54,7 +54,7 @@
   const espApiUrl=(base,path)=>base?base+path:path;
   const DEVICE_KEY=k=>/^(sh_light_\d+$|sh_light_schedules_\d+|sh_light_schedule_\d+|sh_light_timers|sh_cool_|sh_cool_schedules$|sh_cool_schedule$|sh_scenarios_v2|sh_wifi_settings|sh_auto_)/.test(k);
   const rawSet=Storage.prototype.setItem, rawGet=Storage.prototype.getItem, rawRemove=Storage.prototype.removeItem;
-  let espConnected=false, syncingFromEsp=false, lastState=null,lastConfigSyncAt=0;
+  let espConnected=false, syncingFromEsp=false, lastState=null,lastConfigSyncAt=0,configEpoch=0;
   // Per-device API key is stored in this browser after private pairing.
   let deviceApiPassword='';
   try{deviceApiPassword=localStorage.getItem('deltaDevicePassword')||sessionStorage.getItem('deltaDevicePassword')||'';}catch(e){}
@@ -157,7 +157,7 @@
     }
     throw lastError||new Error('دستگاه در شبکه محلی یا تونل در دسترس نیست');
   }
-  const pendingConfig=new Map(),configChains=new Map(),PENDING_CONFIG_KEY='delta_pending_config_v1';
+  const pendingConfig=new Map(),configChains=new Map(),configJobs=new Map(),PENDING_CONFIG_KEY='delta_pending_config_v1';
   try{
     const savedPending=JSON.parse(rawGet.call(localStorage,PENDING_CONFIG_KEY)||'{}');
     if(savedPending&&typeof savedPending==='object'&&!Array.isArray(savedPending)){
@@ -179,6 +179,17 @@
           const value=typeof v==='string'?v:JSON.stringify(v);
           if(typeof value==='string'&&value.length<=12000){rawSet.call(localStorage,k,value);count++;}
         }
+      }
+      // The UI model is initialized before the asynchronous device response.
+      // Updating localStorage alone leaves the displayed scenario list stale.
+      if(!pendingConfig.has('sh_scenarios_v2') && Object.prototype.hasOwnProperty.call(storage,'sh_scenarios_v2')){
+        try{
+          const list=JSON.parse(storage.sh_scenarios_v2);
+          if(Array.isArray(list) && typeof scenarios!=='undefined' && editingScenarioId===null && !document.getElementById('saveScenarioBtn')?.disabled){
+            scenarios=list.filter(x=>x&&typeof x.id==='string').map(x=>({...x,enabled:x.enabled===true,lights:Array.from({length:6},(_,i)=>Array.isArray(x.lights)?(x.lights[i]||'keep'):'keep')}));
+            if(typeof renderScenarioCards==='function')renderScenarioCards();
+          }
+        }catch(e){console.warn('Invalid device scenario list',e);}
       }
       // Explicit firmware tombstones identify keys intentionally deleted while
       // the phone was closed. Do not migrate those stale browser copies back.
@@ -268,7 +279,7 @@
     if(type==='set_light_name'){const key='sh_light_'+p.index,old=localJson(key,{});old.name=p.name.trim().slice(0,28);return localWrite(key,old);}
     if(type==='set_light'){
       const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);try{weeklyLampManualOverride[p.index]=true;}catch{}
-      const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;if(typeof p.name==='string'&&p.name.trim())old.name=p.name.trim().slice(0,28);return localWrite(key,old);
+      const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;return localWrite(key,old);
     }
     if(type==='set_cooling'){
       if(p.manual){rawRemove.call(localStorage,'sh_cool_timer');rawRemove.call(localStorage,'sh_cool_repeat');rawRemove.call(localStorage,'sh_cool_schedules');rawRemove.call(localStorage,'sh_auto_cooling');try{weeklyCoolManualOverride=true;autoEnabled=false;activeAutoRuleId=null;if(typeof renderAuto==='function')renderAuto();}catch{}}
@@ -330,7 +341,7 @@
     if(type==='set_light_name'){const key='sh_light_'+p.index,old=localJson(key,{});old.name=p.name.trim().slice(0,28);localWrite(key,old);}
     if(type==='set_light'){
       const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);try{weeklyLampManualOverride[p.index]=true;}catch{}
-      const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;if(typeof p.name==='string'&&p.name.trim())old.name=p.name.trim().slice(0,28);localWrite(key,old);
+      const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;localWrite(key,old);
     }
     const manualCoolOwnership=(type==='set_cooling'&&p.manual===true)||type==='set_pump'||type==='start_cooling_timer'||type==='start_cooling_repeat'||type==='cancel_cooling_repeat';
     if(manualCoolOwnership){
@@ -389,10 +400,18 @@
     for(const key of keys)if(pendingConfig.delete(key))changed=true;
     if(changed)persistPendingConfig();
   }
+  // Diagnostic codes are displayed independently of page-specific status text.
+  function deltaDiag(code, detail=''){
+    let el=document.getElementById('deltaDiagnostic');
+    if(!el){el=document.createElement('div');el.id='deltaDiagnostic';el.style.cssText='position:fixed;bottom:12px;left:8px;right:8px;z-index:2147483647;background:#251b0c;color:#fff1cb;border:2px solid #e9ac42;border-radius:12px;padding:12px;font: bold 15px Tahoma,sans-serif;direction:rtl;box-shadow:0 4px 18px #0008';document.body.appendChild(el);}
+    el.textContent='کد بررسی: '+code+(detail?' | '+detail:'');
+  }
+  function diagType(type){return type==='start_light_timer'?'T':(type==='apply_scenario'||type==='disable_scenario'?'S':'');}
   function drainCommandQueue(){
     if(commandQueueBusy||!commandQueue.length)return;
     commandQueue.sort((a,b)=>b.priority-a.priority||a.sequence-b.sequence);
     const item=commandQueue.shift();commandQueueBusy=true;
+    const diag=diagType(item.type);let stage=1;
     (async()=>{
       const conflictKeys=commandConfigConflicts(item.type,item.payload).filter(k=>pendingConfig.has(k));
       const waits=conflictKeys.map(k=>mirrorConfig(k,pendingConfig.get(k)));
@@ -402,37 +421,41 @@
         // automation edit. A failed metadata write must not block a real relay
         // command; the firmware removes the competing automation atomically.
         const unresolved=results.some(ok=>ok!==true)||conflictKeys.some(k=>pendingConfig.has(k));
-        if(unresolved&&!isManualOverrideCommand(item.type,item.payload)){
+        if(unresolved&&diag)deltaDiag(diag+'101','تأیید تنظیمات متداخل');
+        if(unresolved&&!isManualOverrideCommand(item.type,item.payload)&&item.type!=='set_light_name'){
           showEspError('ذخیره تنظیمات متداخل روی دستگاه تأیید نشد؛ فرمان اجرا نشد.','Conflicting settings were not confirmed on the device; command was not sent.');
           return false;
         }
       }
-      if(!espConnected){showEspError('ارتباط با دستگاه برقرار نیست؛ فرمان ارسال نشد.','Device is offline; command not sent.');return false;}
+      if(!espConnected){if(diag)deltaDiag(diag+'102','ارتباط دستگاه');window.deltaLastDeviceError='device_offline';showEspError('ارتباط با دستگاه برقرار نیست؛ فرمان ارسال نشد.','Device is offline; command not sent.');return false;}
       try{
         if(item.type==='start_light_timer'||item.type==='start_cooling_timer'||item.type==='start_cooling_repeat'){
-          const clock=await espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()},'POST',3500);
+          stage=3;const clock=await espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()},'POST',3500);
           if(!clock?.ok)throw new Error('device_clock_sync_failed');
           rawSet.call(localStorage,'sh_device_time_sync',String(Date.now()));
         }
-        const requestId='dlt-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
-        const result=await espRequest(ESP_API.command,{type:item.type,...item.payload,_rid:requestId});
-        if(result.ok===false||result.success===false||result.error){showEspError('دستگاه فرمان را نپذیرفت.','Device rejected the command.');return false;}
-        if(isManualOverrideCommand(item.type,item.payload))clearSupersededPendingConfig(item.type,item.payload);
+        stage=4;const requestId='dlt-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
+        configEpoch++;
+        let result;try{result=await espRequest(ESP_API.command,{type:item.type,...item.payload,_rid:requestId});}finally{configEpoch++;}
+        if(result.ok===false||result.success===false||result.error){if(diag)deltaDiag(result.error||diag+'104','پاسخ دستگاه');window.deltaLastDeviceError=result.error||'command_rejected';showEspError('دستگاه فرمان را نپذیرفت.','Device rejected the command.');return false;}
+        if(isManualOverrideCommand(item.type,item.payload)||item.type==='set_light_name')clearSupersededPendingConfig(item.type,item.payload);
         if(item.type==='set_light'||item.type==='set_light_name'||(item.type==='set_cooling'&&item.payload.manual===true)||item.type==='set_pump'||item.type==='start_light_timer'||item.type==='start_cooling_timer'||item.type==='start_cooling_repeat'||item.type==='cancel_cooling_repeat'||item.type==='apply_scenario')mirrorManualCommandLocally(item.type,item.payload);
         return true;
       }catch(e){
+        if(diag)deltaDiag(e?.data?.error||diag+'10'+stage,'مرحله فرمان');
         if(!Number.isInteger(e?.status)){espConnected=false;const localOk=localOfflineCommand(item.type,item.payload);if(localOk){showEspError('ارتباط دستگاه قطع شد؛ تغییر فقط در حافظه محلی گوشی ذخیره شد و رله فیزیکی تأیید نشده است.','Device connection lost; saved locally only. Physical relay state is unconfirmed.');return false;}}
-        showEspError(e?.status===409?'این فرمان با مالکیت سناریو یا برنامه فعال تداخل دارد.':(e?.status===507?'ذخیره‌سازی دستگاه برای اجرای فرمان کافی نیست.':`فرمان رد شد (HTTP ${e?.status||'نامشخص'}).`),'Command rejected or failed.');return false;
+        window.deltaLastDeviceError=e?.data?.error||e?.message||'command_failed';showEspError(e?.status===409?'این فرمان با مالکیت سناریو یا برنامه فعال تداخل دارد.':(e?.status===507?'ذخیره‌سازی دستگاه برای اجرای فرمان کافی نیست.':`فرمان رد شد (HTTP ${e?.status||'نامشخص'}).`),'Command rejected or failed.');return false;
       }
     })().then(item.resolve).catch(()=>item.resolve(false)).finally(()=>{commandQueueBusy=false;drainCommandQueue();});
   }
   async function sendCommand(type,payload={}){
-    if(!validCommandPayload(type,payload)){showEspError('فرمان نامعتبر مسدود شد.','Invalid command blocked.');return false;}
-    if(!espConnected){await window.SmartHomeESP.refresh();if(!espConnected){showEspError('ارتباط با دستگاه برقرار نیست؛ فرمان اجرا نشد.','Device offline; command not sent.');return false;}}
+    window.deltaLastDeviceError='';
+    if(!validCommandPayload(type,payload)){if(diagType(type))deltaDiag(diagType(type)+'100','اعتبار فرمان');window.deltaLastDeviceError='invalid_command';showEspError('فرمان نامعتبر مسدود شد.','Invalid command blocked.');return false;}
+    if(!espConnected){await window.SmartHomeESP.refresh();if(!espConnected){if(diagType(type))deltaDiag(diagType(type)+'102','ارتباط دستگاه');showEspError('ارتباط با دستگاه برقرار نیست؛ فرمان اجرا نشد.','Device offline; command not sent.');return false;}}
     const signature=type+':'+JSON.stringify(payload),now=Date.now(),last=recentCommandKeys.get(signature)||0;
     // Only suppress an almost-simultaneous duplicate tap; never drop a later
     // deliberate command merely because the previous one was sent recently.
-    if(now-last<80)return false;
+    if(now-last<80&&type!=='set_light_name'){window.deltaLastDeviceError='duplicate_command';return false;}
     recentCommandKeys.set(signature,now);
     if(recentCommandKeys.size>40){for(const [k,t] of recentCommandKeys)if(now-t>5000)recentCommandKeys.delete(k);}
     return new Promise(resolve=>{commandQueue.push({type,payload,priority:commandPriority(type,payload),sequence:commandSequence++,resolve});drainCommandQueue();});
@@ -488,17 +511,23 @@
   // Configuration writes are queued per key. The browser copy is committed first;
   // ESP32 synchronization is retried/awaitable instead of being fire-and-forget.
   function mirrorConfig(key,payload){
+    if(/^sh_light_[0-5]$/.test(key)){pendingConfig.delete(key);persistPendingConfig();return Promise.resolve(true);}
+    const existing=configJobs.get(key);
+    if(existing&&existing.payload===payload)return existing.job;
     pendingConfig.set(key,payload);persistPendingConfig();
     if(!espConnected)return Promise.resolve(false);
     const previous=configChains.get(key)||Promise.resolve(true);
     const job=previous.catch(()=>false).then(async()=>{
       if(!espConnected)return false;
       const current=pendingConfig.get(key);if(!current)return true;
-      await espRequest(ESP_API.config,current);
+      window.deltaLastDeviceError="";
+      configEpoch++;
+      try{await espRequest(ESP_API.config,current);}finally{configEpoch++;}
       if(pendingConfig.get(key)===current){pendingConfig.delete(key);persistPendingConfig();}
       return true;
-    }).catch(e=>{if(!Number.isInteger(e?.status))espConnected=false;showEspError('ذخیره روی دستگاه انجام نشد؛ نسخه مرورگر حفظ شد.','Device save failed; browser copy was preserved.');return false;});
-    configChains.set(key,job);return job;
+    }).catch(e=>{if(!Number.isInteger(e?.status))espConnected=false;window.deltaLastDeviceError=e?.data?.error||e?.message||'config_failed';showEspError('خطای ذخیره دستگاه: '+window.deltaLastDeviceError,'Device save error: '+window.deltaLastDeviceError);return false;});
+    configChains.set(key,job);configJobs.set(key,{payload,job});
+    job.finally(()=>{if(configJobs.get(key)?.job===job)configJobs.delete(key);});return job;
   }
   Storage.prototype.setItem=function(key,value){rawSet.call(this,key,value);if(!syncingFromEsp&&this===localStorage&&DEVICE_KEY(String(key)))mirrorConfig(String(key),{key:String(key),value:String(value)});};
   Storage.prototype.removeItem=function(key){rawRemove.call(this,key);if(!syncingFromEsp&&this===localStorage&&DEVICE_KEY(String(key)))mirrorConfig(String(key),{key:String(key),deleted:true});};
@@ -506,15 +535,18 @@
   // Never postpone page controls while storage synchronization is in progress.
   // Export a small API for existing UI handlers.
   window.SmartHomeESP={setApiBase:url=>{const u=new URL(String(url));if(u.protocol!=='https:'||u.origin===location.origin)throw new Error('HTTPS tunnel URL required');espApiBase=u.origin+u.pathname.replace(/\/$/,'');localStorage.setItem('deltaEspApiBase',espApiBase);location.reload();},setLocalBase:url=>{const u=new URL(String(url).includes('://')?String(url):'http://'+String(url));if(u.protocol!=='http:'||!isPrivateHost(u.hostname)||u.username||u.password)throw new Error('Private LAN address required');localApiBase=u.origin;localStorage.setItem('deltaEspLocalBase',localApiBase);location.reload();},clearApiBase:()=>{localStorage.removeItem('deltaEspApiBase');location.reload();},connectLocal:async()=>{const st=await espRequest(ESP_API.state,undefined,'GET',5000);espConnected=true;lastState=st;updateNetworkStatus(st);return st;},setTunnelToken:token=>{if(!/^[0-9a-fA-F]{48}$/.test(String(token)))throw new Error('توکن باید دقیقاً ۴۸ رقم یا حرف هگز باشد');return sendCommand('set_tunnel_token',{token:String(token)});},setTunnelConfig:async(token,url)=>{if(!/^[0-9a-fA-F]{48}$/.test(String(token)))throw new Error('توکن باید دقیقاً ۴۸ رقم یا حرف هگز باشد');const u=new URL(String(url));if(u.protocol!=='https:'||u.username||u.password||u.href.length>200)throw new Error('آدرس HTTPS تونل معتبر نیست');const base=u.origin+u.pathname.replace(/\/$/,'');const ok=await sendCommand('set_tunnel_config',{token:String(token),url:base});if(ok){espApiBase=base;localStorage.setItem('deltaEspApiBase',base);}return ok;},testTunnel:async()=>{if(!espApiBase)throw new Error('آدرس تونل هنوز از میکرو دریافت نشده است');return requestDeviceAt(espApiBase,false,ESP_API.state,undefined,'GET',8000);},request:espRequest,command:sendCommand,cacheLocal:(key,value)=>rawSet.call(localStorage,key,value),scanWifi:async()=>{const deadline=Date.now()+45000;let lastError=null,scanTarget=null;while(Date.now()<deadline){try{let data;if(scanTarget){data=await requestDeviceAt(scanTarget.base,scanTarget.local,ESP_API.wifiScan,undefined,'GET',10000);}else{data=await espRequest(ESP_API.wifiScan,undefined,'GET',10000,target=>{scanTarget=target;});}if(data&&data.scanning===false)return Array.isArray(data.networks)?data.networks:[];if(data?.error){lastError=new Error(String(data.error));if(data.error!=='wifi_scan_busy')throw lastError;}}catch(e){lastError=e;if(Number.isInteger(e?.status)&&e.status>=400&&e.status<500&&e.status!==408&&e.status!==429)throw e;}await new Promise(resolve=>setTimeout(resolve,650));}const err=new Error(lastError?.message||'wifi_scan_timeout');err.code=lastError?.code||'wifi_scan_timeout';throw err;},syncTime:async()=>espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()}),isConnected:()=>espConnected,getState:()=>lastState,
-    getConfig:async()=>{const cfg=await espRequest(ESP_API.configState,undefined,'GET',5000);setDeviceCache(cfg.storage||{});lastConfigSyncAt=Date.now();return cfg.storage||{};},
+    getConfig:async()=>{const epoch=configEpoch;const cfg=await espRequest(ESP_API.configState,undefined,'GET',5000);if(epoch===configEpoch){setDeviceCache(cfg.storage||{});lastConfigSyncAt=Date.now();}return cfg.storage||{};},
+    saveScenarioConfig:async value=>{if(!espConnected)return false;return mirrorConfig('sh_scenarios_v2',{key:'sh_scenarios_v2',value:String(value)});},
+    discardFailedScenarioSave:value=>{const p=pendingConfig.get('sh_scenarios_v2');if(p&&p.value===value){pendingConfig.delete('sh_scenarios_v2');persistPendingConfig();}},
     flushConfig:async key=>{const k=String(key);if(!espConnected)return false;if(pendingConfig.has(k))return mirrorConfig(k,pendingConfig.get(k));return true;},
     pollState:async()=>{try{const st=await espRequest(ESP_API.state,undefined,'GET',3000);espConnected=true;lastState=st;updateNetworkStatus(st);return st;}catch(e){if(!Number.isInteger(e?.status))espConnected=false;return null;}},
-    refresh:async()=>{try{const st=await espRequest(ESP_API.state,undefined,'GET',3500);espConnected=true;lastState=st;updateNetworkStatus(st);if(Date.now()-lastConfigSyncAt>30000){espRequest(ESP_API.configState,undefined,'GET',5000).then(cfg=>{setDeviceCache(cfg.storage||{});lastConfigSyncAt=Date.now();}).catch(()=>{});}const last=Number(rawGet.call(localStorage,'sh_device_time_sync')||0);if(!st?.status?.timeValid||Date.now()-last>3600000){espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()},'POST',3000).then(ts=>{if(ts?.ok)rawSet.call(localStorage,'sh_device_time_sync',String(Date.now()));}).catch(()=>{});}for(const [k,p] of pendingConfig){mirrorConfig(k,p);}return st;}catch(e){if(!Number.isInteger(e?.status))espConnected=false;return null;}}};
+    refresh:async()=>{try{const st=await espRequest(ESP_API.state,undefined,'GET',3500);espConnected=true;lastState=st;updateNetworkStatus(st);if(Date.now()-lastConfigSyncAt>30000){const epoch=configEpoch;espRequest(ESP_API.configState,undefined,'GET',5000).then(cfg=>{if(epoch===configEpoch){setDeviceCache(cfg.storage||{});lastConfigSyncAt=Date.now();}}).catch(()=>{});}const last=Number(rawGet.call(localStorage,'sh_device_time_sync')||0);if(!st?.status?.timeValid||Date.now()-last>3600000){espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()},'POST',3000).then(ts=>{if(ts?.ok)rawSet.call(localStorage,'sh_device_time_sync',String(Date.now()));}).catch(()=>{});}for(const [k,p] of pendingConfig){mirrorConfig(k,p);}return st;}catch(e){if(!Number.isInteger(e?.status))espConnected=false;return null;}}};
   // Background reconciliation: the UI and command handlers are already available.
   if(espConnected){
     (async()=>{
       try{
-        const cfg=await espRequest(ESP_API.configState,undefined,'GET',5000);
+        const epoch=configEpoch;const cfg=await espRequest(ESP_API.configState,undefined,'GET',5000);
+        if(epoch!==configEpoch)return;
         initial.storage=cfg.storage||{};lastConfigSyncAt=Date.now();setDeviceCache(initial.storage);
         if(pendingConfig.size)await Promise.all([...pendingConfig].map(([k,p])=>mirrorConfig(k,p)));
         const migrationMarker='delta_v174_device_migration_done';
@@ -522,7 +554,7 @@
           const remote=initial.storage||{},jobs=[];
           for(let i=0;i<localStorage.length;i++){
             const k=localStorage.key(i);
-            if(k&&DEVICE_KEY(k)&&!pendingConfig.has(k)&&!Object.prototype.hasOwnProperty.call(remote,k)){
+            if(k&&DEVICE_KEY(k)&&!/^sh_light_[0-5]$/.test(k)&&!pendingConfig.has(k)&&!Object.prototype.hasOwnProperty.call(remote,k)){
               const v=rawGet.call(localStorage,k);if(v!==null)jobs.push(mirrorConfig(k,{key:k,value:v}));
             }
           }
@@ -566,7 +598,18 @@ const defaultLightNames=['لوستر پذیرایی ۱','لوستر پذیرای
 const defaultLights=defaultLightNames.map((name,i)=>({name,on:false,module:i<2?1:i,channel:i===1?2:1}));
 let lights=defaultLights.map((v,i)=>{try{return {...v,...JSON.parse(localStorage.getItem('sh_light_'+i)||'{}')}}catch{return {...v}}});
 let applyingScenario=false;const lightStateLocalAt=Array(6).fill(0);function lightAddress(i){return {index:i,module:i<2?1:i,channel:i===1?2:1,on:!!lights[i]?.on,name:lights[i]?.name||''};}function lightTimerAddress(i){return {index:i,module:i<2?1:i,channel:i===1?2:1};}async function saveLight(i){lightStateLocalAt[i]=Date.now();try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));else localStorage.setItem('sh_light_'+i,JSON.stringify(lights[i]));}catch{};if(applyingScenario||!window.SmartHomeESP)return false;const ok=await window.SmartHomeESP.command('set_light',lightAddress(i));if(!ok){const st=await window.SmartHomeESP.refresh?.();if(st?.status?.lights?.[i]){lights[i].on=!!st.status.lights[i].on;lights[i].name=st.status.lights[i].name||lights[i].name;renderLights();}$('#lightTimerStatus').textContent='تغییر چراغ روی دستگاه تأیید نشد؛ وضعیت واقعی دستگاه بازیابی شد.';}return ok;}
-async function saveLightName(i){const requested=String(lights[i]?.name||'').trim().slice(0,28);if(!requested)return false;try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));else localStorage.setItem('sh_light_'+i,JSON.stringify(lights[i]));}catch{}if(!window.SmartHomeESP)return false;const ok=await window.SmartHomeESP.command('set_light_name',{index:i,name:requested});if(!ok){const st=await window.SmartHomeESP.refresh?.();if(st?.status?.lights?.[i])lights[i].name=st.status.lights[i].name||requested;showEspError('ذخیره نام چراغ روی دستگاه تأیید نشد؛ نام قبلی بازیابی شد.','Device did not confirm the light name; previous name was restored.');return false;}lights[i].name=requested;return true;}
+async function saveLightName(i,requested){
+  window.deltaLastDeviceError='';
+  requested=String(requested||'').trim();
+  if(!requested||requested.length>28||!window.SmartHomeESP)return false;
+  lightStateLocalAt[i]=Date.now();
+  const ok=await window.SmartHomeESP.command('set_light_name',{index:i,name:requested});
+  if(!ok)return false;
+  lightStateLocalAt[i]=Date.now();
+  lights[i].name=requested;
+  try{window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));}catch{}
+  return true;
+}
 function openLightRenameDialog(index){
   const oldName=lights[index]?.name||'';
   const overlay=document.createElement('div');
@@ -585,7 +628,7 @@ function openLightRenameDialog(index){
   const close=()=>{if(closed)return;closed=true;input.blur();input.setAttribute('readonly','readonly');overlay.remove();};
   cancel.addEventListener('click',close);
   overlay.addEventListener('click',e=>{if(e.target===overlay)close();});
-  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');lights[index].name=clean.slice(0,28);const saved=await saveLightName(index);if(!saved){lights[index].name=oldName;save.disabled=false;save.textContent=uiMessage('تلاش دوباره','Retry');return;}close();if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
+  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');const saved=await saveLightName(index,clean);if(!saved){save.disabled=false;save.textContent=uiMessage('تلاش دوباره','Retry')+' ('+(window.deltaLastDeviceError||'save_failed')+')';return;}close();if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
   input.addEventListener('input',()=>input.setCustomValidity(''));
   input.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();close();}});
   requestAnimationFrame(()=>{input.focus();input.select();});
@@ -843,15 +886,15 @@ const defaultScenarios=[
 ];
 let scenarios=[];let editingScenarioId=null;
 try{const stored=JSON.parse(localStorage.getItem(scenarioStorageKey)||'null');if(Array.isArray(stored)&&stored.length){scenarios=stored.map(x=>{const validRestore=!!x?._restore;return {...x,enabled:x.enabled===true,lights:Array.from({length:6},(_,i)=>Array.isArray(x.lights)?(x.lights[i]||'keep'):'keep')};});}}catch{}
-if(!scenarios.length)scenarios=defaultScenarios.map(x=>({...x,enabled:false,lights:x.lights.slice()}));else scenarios=scenarios.map(x=>{if(x.builtIn&&x.enabled!==true){const def=defaultScenarios.find(d=>d.id===x.id);if(def)return {...x,lights:def.lights.slice(),cooling:def.cooling};}return x;});
+if(!scenarios.length)scenarios=defaultScenarios.map(x=>({...x,enabled:false,lights:x.lights.slice()}));
 async function persistScenarios(){
   const serialized=JSON.stringify(scenarios);
-  try{localStorage.setItem(scenarioStorageKey,serialized);if(localStorage.getItem(scenarioStorageKey)!==serialized)throw new Error('بررسی ذخیره‌سازی ناموفق بود.');}
+  try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal(scenarioStorageKey,serialized);else localStorage.setItem(scenarioStorageKey,serialized);if(localStorage.getItem(scenarioStorageKey)!==serialized)throw new Error('بررسی ذخیره‌سازی ناموفق بود.');}
   catch(e){$('#scenarioEditorMsg').textContent='ذخیره سناریو در حافظه مرورگر ناموفق بود؛ فضای ذخیره‌سازی را بررسی کنید.';$('#sceneStatus').textContent='سناریو ذخیره نشد.';return false;}
   if(typeof voiceRebuildRecognizerGrammar==='function')voiceRebuildRecognizerGrammar();
   if(!window.SmartHomeESP){ $('#sceneStatus').textContent='سناریو در حافظه همین مرورگر ذخیره شد.';return true; }
   if(!window.SmartHomeESP.isConnected?.()){ $('#sceneStatus').textContent='سناریو در حافظه همین گوشی ذخیره شد؛ اجرای محلی در دسترس است.';return true; }
-  const synced=await window.SmartHomeESP.flushConfig(scenarioStorageKey);
+  const synced=await window.SmartHomeESP.saveScenarioConfig(serialized);
   if(!synced){$('#sceneStatus').textContent='ذخیره سناریو روی دستگاه تأیید نشد.';return false;}
   return true;
 }
@@ -865,21 +908,35 @@ function renderHomeScenarioStatus(){
  if(!quick)return;
  if(!scenarios.length){quick.innerHTML='<div class="home-scenario-quick-empty">هنوز سناریویی ساخته نشده است؛ از تنظیمات سناریوها یک سناریو بسازید.</div>';return;}
  quick.innerHTML=scenarios.map(sc=>`<div class="home-scenario-quick-item"><strong>${escapeHtml(sc.name)}</strong><button type="button" data-home-scene-toggle="${escapeHtml(String(sc.id))}" aria-pressed="${String(sc.enabled===true)}">${sc.enabled?'غیرفعال کردن':'فعال کردن'}</button></div>`).join('');
- quick.querySelectorAll('[data-home-scene-toggle]').forEach(btn=>btn.addEventListener('click',async()=>{const scene=scenarios.find(x=>String(x.id)===String(btn.dataset.homeSceneToggle));if(!scene||btn.disabled)return;btn.disabled=true;const result=$('#homeScenarioQuickStatus');if(result)result.textContent='در حال اجرای فرمان…';let ok=false;try{ok=await setScenarioEnabled(scene.id,!scene.enabled);if(result)result.textContent=ok?(scene.enabled?'سناریو غیرفعال شد.':'سناریو فعال و اجرا شد.'):'فرمان سناریو ناموفق بود؛ وضعیت اتصال را بررسی کنید.';}catch(e){if(result)result.textContent='خطا در اجرای سناریو؛ ارتباط دستگاه را بررسی کنید.';}renderScenarioCards();const status=$('#homeScenarioQuickList');if(status)status.dataset.lastResult=ok?'success':'failure';}));
+ quick.querySelectorAll('[data-home-scene-toggle]').forEach(btn=>btn.addEventListener('click',async()=>{const scene=scenarios.find(x=>String(x.id)===String(btn.dataset.homeSceneToggle));if(!scene||btn.disabled)return;btn.disabled=true;const result=$('#homeScenarioQuickStatus');if(result)result.textContent='در حال اجرای فرمان…';const wasEnabled=scene.enabled===true;let ok=false;try{ok=await setScenarioEnabled(scene.id,!wasEnabled);if(result)result.textContent=ok?(!wasEnabled?'سناریو فعال و اجرا شد.':'سناریو غیرفعال شد.'):'فرمان سناریو ناموفق بود؛ وضعیت اتصال را بررسی کنید.';}catch(e){if(result)result.textContent='خطا در اجرای سناریو؛ ارتباط دستگاه را بررسی کنید.';}renderScenarioCards();const status=$('#homeScenarioQuickList');if(status)status.dataset.lastResult=ok?'success':'failure';}));
 }
 
 function scenarioApplyCooling(mode){if(!['off','slow','fast'].includes(mode))return;const b=document.querySelector(`[data-mode="${mode}"]`);if(b)b.click();else{setCooling(mode);if(window.SmartHomeESP)window.SmartHomeESP.command('set_cooling',{mode,manual:true});}}
 async function setScenarioEnabled(id,enabled){
-  const s=scenarios.find(x=>String(x.id)===String(id));if(!s)return false;
+  let s=scenarios.find(x=>String(x.id)===String(id));if(!s){deltaDiag('S107','سناریو در رابط پیدا نشد');return false;}
   if(!window.SmartHomeESP){$('#sceneStatus').textContent='رابط محلی برنامه آماده نیست.';return false;}
   // Reconnect before syncing the scenario list. Previously an offline
   // persistScenarios() returned true without uploading anything; sendCommand
   // could then reconnect and issue apply_scenario against an older device list.
   if(!window.SmartHomeESP.isConnected?.())await window.SmartHomeESP.refresh?.();
-  if(!window.SmartHomeESP.isConnected?.()){$('#sceneStatus').textContent='ارتباط با دستگاه برقرار نیست؛ سناریو اجرا نشد.';return false;}
-  const synced=await persistScenarios();if(!synced)return false;
+  if(!window.SmartHomeESP.isConnected?.()){deltaDiag('S102','ارتباط دستگاه');$('#sceneStatus').textContent='ارتباط با دستگاه برقرار نیست؛ سناریو اجرا نشد.';return false;}
+  // The device owns enabled flags. Never upload a stale browser list before
+  // toggling: that can undo a previous command or restore old output states.
+  try {
+    if(!await window.SmartHomeESP.flushConfig('sh_scenarios_v2')){deltaDiag('S101',window.deltaLastDeviceError||'ذخیره تنظیمات سناریو');$('#sceneStatus').textContent='ذخیره سناریو روی دستگاه تأیید نشد.';return false;}
+    const cfg=await window.SmartHomeESP.getConfig();
+    let deviceList=[];try{deviceList=JSON.parse(cfg.sh_scenarios_v2||'[]');}catch{throw new Error('invalid_device_scenarios');}
+    if(!Array.isArray(deviceList))throw new Error('invalid_device_scenarios');
+    if(!deviceList.some(x=>String(x.id)===String(id))){
+      // A built-in or newly created scene may not exist on the device yet.
+      // Preserve device-owned flags and other scenes when adding it.
+      const merged=[...deviceList,...scenarios.filter(x=>!deviceList.some(y=>String(y.id)===String(x.id))).map(x=>({...x,enabled:false}))];
+      if(!await window.SmartHomeESP.saveScenarioConfig(JSON.stringify(merged))){deltaDiag('S105',window.deltaLastDeviceError||'ثبت فهرست سناریو');$('#sceneStatus').textContent='ذخیره سناریو روی دستگاه تأیید نشد.';return false;}
+      window.SmartHomeESP.cacheLocal(scenarioStorageKey,JSON.stringify(merged));
+    }
+  } catch(e){deltaDiag('S106','دریافت فهرست سناریو');$('#sceneStatus').textContent='دریافت سناریو از دستگاه ناموفق بود.';return false;}
   const ok=await window.SmartHomeESP.command(enabled?'apply_scenario':'disable_scenario',{id:String(id)});
-  if(!ok){$('#sceneStatus').textContent='اجرای محلی/دستگاهی سناریو ناموفق بود؛ وضعیت ذخیره‌شده را بررسی کنید.';return false;}
+  if(!ok){$('#sceneStatus').textContent='اجرای سناریو ناموفق بود: '+(window.deltaLastDeviceError||'command_rejected');return false;}
   // sendCommand may have reconnected during its own refresh; determine the
   // transport state only after the command has been acknowledged. A stale
   // pre-command false value used to clear visible timers after a successful run.
@@ -902,16 +959,16 @@ async function setScenarioEnabled(id,enabled){
   return true;
 }
 function renderScenarioCards(){const box=$('#scenarioCards');box.innerHTML='';renderHomeScenarioStatus();const guideScenes=$('#voiceGuideScenarioCommands');if(guideScenes)guideScenes.innerHTML=scenarios.length?scenarios.map(sc=>`• ${escapeHtml(sc.name)} فعال (اجرا و فعال‌سازی)<br>• ${escapeHtml(sc.name)} غیرفعال<br>• ${escapeHtml(sc.name)} اجرا`).join('<br>'):'هنوز سناریویی ذخیره نشده است.';if(!scenarios.length){box.innerHTML='<div class="notice">هنوز سناریویی ذخیره نشده است.</div>';return;}scenarios.forEach(s=>{const card=document.createElement('div');card.className='scenario-card';card.innerHTML=`<div class="scenario-card-head"><div class="scenario-icon">${escapeHtml(s.icon||'✦')}</div><div style="min-width:0;flex:1"><div class="scenario-card-title">${escapeHtml(s.name)}</div><div class="scenario-card-summary">${escapeHtml(scenarioSummary(s))}</div><div class="scenario-card-summary" style="color:${s.enabled?'var(--green)':'var(--muted)'}">${s.enabled?'● فعال':'○ غیرفعال'}</div></div></div><div class="scenario-card-actions"><button class="primary-btn" type="button" data-run-scenario="${escapeHtml(String(s.id))}">▶ اجرای سناریو</button><button class="secondary-btn" type="button" data-toggle-scenario="${escapeHtml(String(s.id))}">${s.enabled?'غیرفعال کردن':'فعال و اجرا'}</button><button class="secondary-btn" type="button" data-edit-scenario="${escapeHtml(String(s.id))}">ویرایش</button>${s.builtIn?'<span class="scenario-default-tag" style="align-self:center;color:var(--muted);font-size:10px">پیش‌فرض</span>':`<button class="secondary-btn danger-btn" type="button" data-delete-scenario="${escapeHtml(String(s.id))}">حذف</button>`}</div>`;
-card.querySelector('[data-run-scenario]').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;const ok=await runScenario(s.id);renderScenarioCards();b.disabled=false;if(!ok)$('#sceneStatus').textContent='اجرای سناریو ناموفق بود؛ اتصال و ذخیره سناریو را بررسی کنید.';});card.querySelector('[data-toggle-scenario]').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;const ok=s.enabled?await setScenarioEnabled(s.id,false):await runScenario(s.id);renderScenarioCards();b.disabled=false;if(!ok)$('#sceneStatus').textContent='تغییر وضعیت سناریو ناموفق بود؛ اتصال و ذخیره سناریو را بررسی کنید.';});card.querySelector('[data-edit-scenario]').addEventListener('click',()=>openScenarioEditor(s.id));const del=card.querySelector('[data-delete-scenario]');if(del)del.addEventListener('click',async()=>{if(s.enabled){const restored=await setScenarioEnabled(s.id,false);if(!restored)return;}scenarios=scenarios.filter(x=>String(x.id)!==String(s.id));const saved=await persistScenarios();renderScenarioCards();if(String(editingScenarioId)===String(s.id))resetScenarioEditor();$('#sceneStatus').textContent=saved?`سناریوی «${s.name}» حذف شد.`:'حذف روی دستگاه تأیید نشد.';});box.appendChild(card);});}
+card.querySelector('[data-run-scenario]').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;const ok=await runScenario(s.id);renderScenarioCards();b.disabled=false;if(!ok&&!$('#sceneStatus').textContent.includes(':'))$('#sceneStatus').textContent='اجرای سناریو ناموفق بود؛ اتصال و ذخیره سناریو را بررسی کنید.';});card.querySelector('[data-toggle-scenario]').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;const ok=s.enabled?await setScenarioEnabled(s.id,false):await runScenario(s.id);renderScenarioCards();b.disabled=false;if(!ok&&!$('#sceneStatus').textContent.includes(':'))$('#sceneStatus').textContent='تغییر وضعیت سناریو ناموفق بود؛ اتصال و ذخیره سناریو را بررسی کنید.';});card.querySelector('[data-edit-scenario]').addEventListener('click',()=>openScenarioEditor(s.id));const del=card.querySelector('[data-delete-scenario]');if(del)del.addEventListener('click',async()=>{if(s.enabled){const restored=await setScenarioEnabled(s.id,false);if(!restored)return;}scenarios=scenarios.filter(x=>String(x.id)!==String(s.id));const saved=await persistScenarios();renderScenarioCards();if(String(editingScenarioId)===String(s.id))resetScenarioEditor();$('#sceneStatus').textContent=saved?`سناریوی «${s.name}» حذف شد.`:'حذف روی دستگاه تأیید نشد.';});box.appendChild(card);});}
 function buildScenarioLightFields(){const box=$('#scenarioLightFields');box.innerHTML='';lights.forEach((light,i)=>{const row=document.createElement('div');row.className='scenario-light-row';row.innerHTML=`<label for="scenarioLight${i}">${escapeHtml(light.name)}</label><select class="field" id="scenarioLight${i}" data-scenario-light="${i}"><option value="keep">بدون تغییر</option><option value="on">روشن</option><option value="off">خاموش</option></select>`;box.appendChild(row);});}
 function updateScenarioLightLabels(){lights.forEach((light,i)=>{const label=$(`[for="scenarioLight${i}"]`);if(label)label.textContent=light.name;});}
 function resetScenarioEditor(){editingScenarioId=null;$('#scenarioName').value='';for(let i=0;i<6;i++)$('#scenarioLight'+i).value='keep';$('#scenarioCooling').value='keep';$('#scenarioEditorTitle').textContent='ساخت سناریوی دلخواه';$('#saveScenarioBtn').textContent='▣ ذخیره سناریو';$('#scenarioEditorMsg').textContent='';}
 function openScenarioEditor(id){const s=scenarios.find(x=>String(x.id)===String(id));if(!s)return;editingScenarioId=s.id;$('#scenarioName').value=s.name;for(let i=0;i<6;i++)$('#scenarioLight'+i).value=s.lights[i]||'keep';$('#scenarioCooling').value=s.cooling||'keep';$('#scenarioEditorTitle').textContent=s.builtIn?'ویرایش سناریوی آماده':'ویرایش سناریوی دلخواه';$('#saveScenarioBtn').textContent='▣ ذخیره تغییرات';$('#scenarioEditorMsg').textContent='تغییرات را ذخیره کنید تا برای دفعات بعد باقی بمانند.';$('#scenarioEditorPanel').scrollIntoView({behavior:'smooth',block:'start'});}
 async function runScenario(id){return setScenarioEnabled(id,true);}
 
-$('#saveScenarioBtn').addEventListener('click',()=>{const name=$('#scenarioName').value.trim();if(!name){$('#scenarioEditorMsg').textContent='لطفاً برای سناریو یک نام وارد کنید.';$('#scenarioName').focus();return;}const data={name,icon:editingScenarioId?((scenarios.find(x=>String(x.id)===String(editingScenarioId))||{}).icon||'✦'):'✦',lights:Array.from({length:6},(_,i)=>$('#scenarioLight'+i).value),cooling:$('#scenarioCooling').value};if(editingScenarioId!==null){const idx=scenarios.findIndex(x=>String(x.id)===String(editingScenarioId));if(idx>=0)scenarios[idx]={...scenarios[idx],...data};else scenarios.push({id:'custom-'+Date.now(),...data,enabled:false,builtIn:false});}else{scenarios.push({id:'custom-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),...data,enabled:false,builtIn:false});}renderScenarioCards();persistScenarios().then(ok=>{if(ok){if(!window.SmartHomeESP?.isConnected?.()&&scenarios.some(x=>x.enabled===true))rebuildLocalScenarioOutputs();$('#scenarioEditorMsg').textContent='سناریو ذخیره شد.';if(!window.SmartHomeESP?.isConnected?.())$('#sceneStatus').textContent='سناریو در حافظه همین مرورگر ذخیره شد.';else if(!$('#sceneStatus').textContent.includes('همگام‌سازی'))$('#sceneStatus').textContent='سناریو ذخیره شد؛ برای اجرا، دکمه اجرای سناریو را بزنید.';}});resetScenarioEditor();});
+$('#saveScenarioBtn').addEventListener('click',async()=>{const saveBtn=$('#saveScenarioBtn');if(saveBtn.disabled)return;const name=$('#scenarioName').value.trim();if(!name){$('#scenarioEditorMsg').textContent='لطفاً برای سناریو یک نام وارد کنید.';$('#scenarioName').focus();return;}const previous=scenarios.map(x=>({...x,lights:x.lights.slice()}));const data={name,icon:editingScenarioId?((scenarios.find(x=>String(x.id)===String(editingScenarioId))||{}).icon||'✦'):'✦',lights:Array.from({length:6},(_,i)=>$('#scenarioLight'+i).value),cooling:$('#scenarioCooling').value};if(editingScenarioId!==null){const idx=scenarios.findIndex(x=>String(x.id)===String(editingScenarioId));if(idx>=0)scenarios[idx]={...scenarios[idx],...data};else scenarios.push({id:'custom-'+Date.now(),...data,enabled:false,builtIn:false});}else{scenarios.push({id:'custom-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),...data,enabled:false,builtIn:false});}saveBtn.disabled=true;const ok=await persistScenarios();saveBtn.disabled=false;if(ok){if(!window.SmartHomeESP?.isConnected?.()&&scenarios.some(x=>x.enabled===true))rebuildLocalScenarioOutputs();$('#scenarioEditorMsg').textContent='سناریو ذخیره شد.';if(!window.SmartHomeESP?.isConnected?.())$('#sceneStatus').textContent='سناریو در حافظه همین مرورگر ذخیره شد.';else if(!$('#sceneStatus').textContent.includes('همگام‌سازی'))$('#sceneStatus').textContent='سناریو ذخیره شد؛ برای اجرا، دکمه اجرای سناریو را بزنید.';}else{window.SmartHomeESP?.discardFailedScenarioSave?.(JSON.stringify(scenarios));scenarios=previous;try{window.SmartHomeESP?.cacheLocal?.(scenarioStorageKey,JSON.stringify(previous));}catch{}$('#scenarioEditorMsg').textContent='ذخیره تأیید نشد؛ دوباره تلاش کنید.';}renderScenarioCards();if(ok)resetScenarioEditor();});
 $('#newScenarioBtn').addEventListener('click',()=>{resetScenarioEditor();$('#scenarioEditorPanel').scrollIntoView({behavior:'smooth',block:'start'});});$('#cancelScenarioEdit').addEventListener('click',resetScenarioEditor);
-buildScenarioLightFields();renderScenarioCards();if(!localStorage.getItem(scenarioStorageKey)&&window.SmartHomeESP?.isConnected?.()){persistScenarios().then(ok=>{if(ok)renderScenarioCards();});}
+buildScenarioLightFields();renderScenarioCards();
 $('#wifiMode').addEventListener('change',()=>{$('#wifiMode').dataset.userTouched='1';$('#wifiFields').style.display=$('#wifiMode').value==='home'?'block':'none'});
 $('#connectLocalNow')?.addEventListener('click',async()=>{const btn=$('#connectLocalNow'),msg=$('#tunnelUiStatus');btn.disabled=true;msg.textContent='در حال جست‌وجوی دستگاه در شبکه محلی؛ اگر مرورگر اجازه خواست، دسترسی شبکه محلی را تأیید کن…';try{const st=await window.SmartHomeESP.connectLocal();const n=st?.network||{};msg.textContent='اتصال محلی برقرار شد؛ IP دستگاه: '+(n.staIp||'دریافت شد')+'. تونل: '+(n.tunnelOnline?'آنلاین':'در حال آماده‌سازی');$('#tunnelAddressStatus').textContent='آدرس محلی: '+(n.localHost||'delta-home.local')+' · تونل: '+(n.tunnelUrl||'هنوز آنلاین نشده');}catch(e){msg.textContent='اتصال محلی برقرار نشد؛ مطمئن شو گوشی و میکرو به وای‌فای خانه وصل‌اند و اجازه شبکه محلی را داده‌ای.';}finally{btn.disabled=false;}});
 const savedTunnelUrl=(()=>{try{return localStorage.getItem('deltaEspApiBase')||'';}catch(e){return '';}})();if($('#tunnelUrlInput')&&savedTunnelUrl)$('#tunnelUrlInput').value=savedTunnelUrl;
@@ -1716,7 +1773,9 @@ try{
             // Ignore stale device snapshots briefly after a voice action; otherwise
             // an older ESP32 response can visually reverse the just-applied state.
             if((lightStateLocalAt[i]||0)>pollStartedAt||(voiceRecentLightCommandAt[i]||0)>pollStartedAt||((now-(lightStateLocalAt[i]||0)<15000)&&Boolean(l.on)!==Boolean(lights[i].on)))return;
-            lights[i]={...lights[i],...l};rawSet.call(localStorage,'sh_light_'+i,JSON.stringify(l));changed=true;
+            const next={...lights[i],...l};
+            if((lightStateLocalAt[i]||0)>pollStartedAt || (now-(lightStateLocalAt[i]||0)<15000))next.name=lights[i].name;
+            lights[i]=next;rawSet.call(localStorage,'sh_light_'+i,JSON.stringify(next));changed=true;
           }
         });
         if(changed&&typeof renderLights==='function')renderLights();
