@@ -124,7 +124,13 @@
           // Before replaying a POST elsewhere, probe the same route with a GET:
           // if the device still answers, the POST may have reached it and replay
           // would be ambiguous; if the route itself is dead, fail over safely.
-          if(verb==='POST'){
+          // These POSTs are safe to retry across routes: time/config writes are
+          // idempotent, and command writes carry a firmware-deduplicated request ID.
+          // This is essential when a cached LAN address accepts GET but its POST
+          // preflight/connection fails; the old probe logic incorrectly stopped here.
+          const retrySafePost = path===ESP_API.time || path===ESP_API.config ||
+            (path===ESP_API.command && typeof body?._rid==='string' && body._rid.length>=12);
+          if(verb==='POST' && !retrySafePost){
             if(Number.isInteger(e?.status)){e.deltaWriteAttempted=true;throw e;}
             try{await requestDeviceAt(target.base,target.local,ESP_API.state,undefined,'GET',Math.min(1800,target.timeout));e.deltaWriteAttempted=true;}
             catch(probeError){if(Number.isInteger(probeError?.status)){e.deltaWriteAttempted=true;}}
@@ -408,7 +414,8 @@
           if(!clock?.ok)throw new Error('device_clock_sync_failed');
           rawSet.call(localStorage,'sh_device_time_sync',String(Date.now()));
         }
-        const result=await espRequest(ESP_API.command,{type:item.type,...item.payload});
+        const requestId='dlt-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
+        const result=await espRequest(ESP_API.command,{type:item.type,...item.payload,_rid:requestId});
         if(result.ok===false||result.success===false||result.error){showEspError('دستگاه فرمان را نپذیرفت.','Device rejected the command.');return false;}
         if(isManualOverrideCommand(item.type,item.payload))clearSupersededPendingConfig(item.type,item.payload);
         if(item.type==='set_light'||item.type==='set_light_name'||(item.type==='set_cooling'&&item.payload.manual===true)||item.type==='set_pump'||item.type==='start_light_timer'||item.type==='start_cooling_timer'||item.type==='start_cooling_repeat'||item.type==='cancel_cooling_repeat'||item.type==='apply_scenario')mirrorManualCommandLocally(item.type,item.payload);
@@ -1742,7 +1749,7 @@ try{
   // Stable module boundaries for future maintenance and firmware integration.
   // UI components use these services instead of creating their own network paths.
   window.DeltaSmartHome=Object.freeze({
-    version:274,
+    version:275,
     modules:Object.freeze({
       device:Object.freeze({request:espRequest,command:sendCommand,refresh:()=>window.SmartHomeESP.refresh(),isConnected:()=>espConnected,getState:()=>lastState,flushConfig:key=>window.SmartHomeESP.flushConfig(key)}),
       lighting:Object.freeze({getAll:()=>lights.map(x=>({...x})),set:(index,on)=>{if(!Number.isInteger(index)||index<0||index>=lights.length||typeof on!=='boolean')return false;voiceSetLight(index,on);return true;}}),

@@ -379,8 +379,19 @@ bool applyScenarioById(const String& id,bool enable){
   sendAllLightModules(true);setCooling(coolingMode,false);setPump(pumpOn,false);return true;
 }
 
+struct DeltaCommandReplayEntry { String id; String response; uint32_t savedAt=0; };
+static DeltaCommandReplayEntry deltaCommandReplay[16];
+static uint8_t deltaCommandReplayNext=0;
+
 void handleCommand(){
   DynamicJsonDocument q(16000);if(deserializeJson(q,server.arg("plain"))||!q.is<JsonObject>()){server.send(400,"application/json","{\"ok\":false,\"error\":\"bad_json\"}");return;}
+  String requestId=q["_rid"]|"";
+  if(requestId.length()>=12&&requestId.length()<=80){
+    const uint32_t now=millis();
+    for(auto &entry:deltaCommandReplay){
+      if(entry.id==requestId && (uint32_t)(now-entry.savedAt)<120000){server.send(200,"application/json",entry.response);return;}
+    }
+  }else requestId="";
   String type=q["type"]|"";bool ok=false;
   if(!fsReady && type!="set_wifi" && type!="wifi_setup_done" && type!="set_light" && type!="set_cooling") {server.send(503,"application/json","{\"ok\":false,\"error\":\"storage_unavailable\"}");return;}
   if((type=="set_wifi"||type=="wifi_setup_done")&&!wifiPrefsReady){server.send(503,"application/json","{\"ok\":false,\"error\":\"wifi_nvs_unavailable\"}");return;}
@@ -540,7 +551,14 @@ void handleCommand(){
   }
   else if(type=="wifi_setup_done"){wifiPrefs.putBool("setupDone",true);if(wifiPrefs.getBool("setupDone",false)){wifiSetupDone=true;ok=true;}}
   if(ok)commitPendingScenarioRelease();else rollbackPendingScenarioRelease();
-  if(ok)server.send(200,"application/json","{\"ok\":true,\"saved\":true}");
+  if(ok){
+    const char* response="{\"ok\":true,\"saved\":true}";
+    if(requestId.length()){
+      DeltaCommandReplayEntry &entry=deltaCommandReplay[deltaCommandReplayNext++%16];
+      entry.id=requestId;entry.response=response;entry.savedAt=millis();
+    }
+    server.send(200,"application/json",response);
+  }
   else if(runtimeDirty)server.send(507,"application/json","{\"ok\":false,\"error\":\"storage_write_failed\"}");
   else server.send(400,"application/json","{\"ok\":false,\"error\":\"invalid_command\"}");
 }
