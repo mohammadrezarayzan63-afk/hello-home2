@@ -267,7 +267,7 @@
     if((type==='set_light'||(type==='set_cooling'&&p.manual===true)||type==='set_pump'||type==='start_light_timer'||type==='start_cooling_timer'||type==='start_cooling_repeat'||type==='cancel_cooling_repeat')&&scenarioOwns){savedScenes.forEach(x=>{if(x.enabled===true){x.enabled=false;delete x._restore;}});localWrite('sh_scenarios_v2',savedScenes);rawRemove.call(localStorage,'sh_local_scenario_baseline');}
     if(type==='set_light_name'){const key='sh_light_'+p.index,old=localJson(key,{});old.name=p.name.trim().slice(0,28);return localWrite(key,old);}
     if(type==='set_light'){
-      const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);rawRemove.call(localStorage,'sh_light_schedules_'+p.index);try{weeklyLampManualOverride[p.index]=true;}catch{}
+      const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);try{weeklyLampManualOverride[p.index]=true;}catch{}
       const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;if(typeof p.name==='string'&&p.name.trim())old.name=p.name.trim().slice(0,28);return localWrite(key,old);
     }
     if(type==='set_cooling'){
@@ -313,7 +313,7 @@
     // are stored locally so they resume and catch up when the page is reopened.
     if(type==='start_light_timer'){
       const key='sh_light_'+p.index,old=localJson(key,{});old.on=true;localWrite(key,old);
-      rawRemove.call(localStorage,'sh_light_schedules_'+p.index);try{weeklyLampManualOverride[p.index]=true;}catch{}
+      try{weeklyLampManualOverride[p.index]=true;}catch{}
       return true;
     }
     if(type==='start_cooling_timer'||type==='start_cooling_repeat'||type==='cancel_cooling_repeat'){
@@ -329,7 +329,7 @@
     // countdowns, weekly calendars and temperature automation in browser storage.
     if(type==='set_light_name'){const key='sh_light_'+p.index,old=localJson(key,{});old.name=p.name.trim().slice(0,28);localWrite(key,old);}
     if(type==='set_light'){
-      const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);rawRemove.call(localStorage,'sh_light_schedules_'+p.index);try{weeklyLampManualOverride[p.index]=true;}catch{}
+      const timers=localJson('sh_light_timers',{});delete timers[p.index];localWrite('sh_light_timers',timers);try{weeklyLampManualOverride[p.index]=true;}catch{}
       const key='sh_light_'+p.index,old=localJson(key,{});old.on=!!p.on;if(typeof p.name==='string'&&p.name.trim())old.name=p.name.trim().slice(0,28);localWrite(key,old);
     }
     const manualCoolOwnership=(type==='set_cooling'&&p.manual===true)||type==='set_pump'||type==='start_cooling_timer'||type==='start_cooling_repeat'||type==='cancel_cooling_repeat';
@@ -340,7 +340,7 @@
     if(type==='set_cooling'&&p.manual===true){rawSet.call(localStorage,'sh_cool_mode',p.mode);rawSet.call(localStorage,'sh_pump_on',p.mode==='off'?'0':'1');}
     if(type==='set_pump')rawSet.call(localStorage,'sh_pump_on',p.on?'1':'0');
     if(type==='start_light_timer'){
-      rawRemove.call(localStorage,'sh_light_schedules_'+p.index);
+      
       try{weeklyLampManualOverride[p.index]=true;}catch{}
     }
     const releasesScenario=type==='set_light'||manualCoolOwnership||type==='start_light_timer';
@@ -585,7 +585,7 @@ function openLightRenameDialog(index){
   const close=()=>{if(closed)return;closed=true;input.blur();input.setAttribute('readonly','readonly');overlay.remove();};
   cancel.addEventListener('click',close);
   overlay.addEventListener('click',e=>{if(e.target===overlay)close();});
-  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');lights[index].name=clean.slice(0,28);const saved=await saveLightName(index);if(!saved){save.disabled=false;save.textContent=uiMessage('تلاش دوباره','Retry');return;}close();if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
+  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');lights[index].name=clean.slice(0,28);const saved=await saveLightName(index);if(!saved){lights[index].name=oldName;save.disabled=false;save.textContent=uiMessage('تلاش دوباره','Retry');return;}close();if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
   input.addEventListener('input',()=>input.setCustomValidity(''));
   input.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();close();}});
   requestAnimationFrame(()=>{input.focus();input.select();});
@@ -842,7 +842,7 @@ const defaultScenarios=[
  {id:'rest',name:'استراحت',icon:'✧',builtIn:true,lights:['on','off','off','off','keep','keep'],cooling:'keep'}
 ];
 let scenarios=[];let editingScenarioId=null;
-try{const stored=JSON.parse(localStorage.getItem(scenarioStorageKey)||'null');if(Array.isArray(stored)&&stored.length){scenarios=stored.map(x=>{const validRestore=!!x?._restore;return {...x,enabled:x.enabled===true&&!!validRestore,lights:Array.from({length:6},(_,i)=>Array.isArray(x.lights)?(x.lights[i]||'keep'):'keep')};});}}catch{}
+try{const stored=JSON.parse(localStorage.getItem(scenarioStorageKey)||'null');if(Array.isArray(stored)&&stored.length){scenarios=stored.map(x=>{const validRestore=!!x?._restore;return {...x,enabled:x.enabled===true,lights:Array.from({length:6},(_,i)=>Array.isArray(x.lights)?(x.lights[i]||'keep'):'keep')};});}}catch{}
 if(!scenarios.length)scenarios=defaultScenarios.map(x=>({...x,enabled:false,lights:x.lights.slice()}));else scenarios=scenarios.map(x=>{if(x.builtIn&&x.enabled!==true){const def=defaultScenarios.find(d=>d.id===x.id);if(def)return {...x,lights:def.lights.slice(),cooling:def.cooling};}return x;});
 async function persistScenarios(){
   const serialized=JSON.stringify(scenarios);
@@ -1749,7 +1749,7 @@ try{
   // Stable module boundaries for future maintenance and firmware integration.
   // UI components use these services instead of creating their own network paths.
   window.DeltaSmartHome=Object.freeze({
-    version:275,
+    version:276,
     modules:Object.freeze({
       device:Object.freeze({request:espRequest,command:sendCommand,refresh:()=>window.SmartHomeESP.refresh(),isConnected:()=>espConnected,getState:()=>lastState,flushConfig:key=>window.SmartHomeESP.flushConfig(key)}),
       lighting:Object.freeze({getAll:()=>lights.map(x=>({...x})),set:(index,on)=>{if(!Number.isInteger(index)||index<0||index>=lights.length||typeof on!=='boolean')return false;voiceSetLight(index,on);return true;}}),
