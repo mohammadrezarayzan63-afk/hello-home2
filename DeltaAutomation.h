@@ -154,13 +154,30 @@ void evaluateAuto(){
   if(ambientTemp>=autoStart&&coolingMode=="off")setCooling(autoMode);
   else if(ambientTemp<=autoStop&&coolingMode!="off")setCooling("off");
 }
-void serviceTimers(){if(scenarioBaselineValid)return;uint64_t now=nowEpoch();if(!now)return;bool changed=false,moduleChanged[RF_MODULE_COUNT]={false,false,false,false,false};for(int i=0;i<LIGHT_COUNT;i++)if(!scheduleLightState[i]&&!scheduleLightOverride[i]&&lightTimerEnd[i]&&now>=lightTimerEnd[i]){lightTimerEnd[i]=0;lightOn[i]=false;moduleChanged[rfModuleForLight(i)]=true;changed=true;}for(int m=0;m<RF_MODULE_COUNT;m++)if(moduleChanged[m]){if(m==0)sendRfModule(0,lightOn[0],lightOn[1]);else sendRfModule(m,lightOn[m+1],false);}
+void serviceTimers(){
+  uint64_t now=nowEpoch();if(!now)return;
+  const bool scenarioOwns=scenarioBaselineValid;
+  bool changed=false,moduleChanged[RF_MODULE_COUNT]={false,false,false,false,false};
+  for(int i=0;i<LIGHT_COUNT;i++){
+    if(!scheduleLightState[i]&&!scheduleLightOverride[i]&&lightTimerEnd[i]&&now>=lightTimerEnd[i]){
+      lightTimerEnd[i]=0;
+      if(scenarioOwns){
+        // The scenario keeps the physical output until it is released, but an
+        // elapsed countdown must update the saved pre-scenario state.
+        scenarioBaselineLights[i]=false;
+      }else{
+        lightOn[i]=false;moduleChanged[rfModuleForLight(i)]=true;
+      }
+      changed=true;
+    }
+  }
+  for(int m=0;m<RF_MODULE_COUNT;m++)if(moduleChanged[m]){
+    if(m==0)sendRfModule(0,lightOn[0],lightOn[1]);else sendRfModule(m,lightOn[m+1],false);
+  }
   if(coolingTimerEnd&&now>=coolingTimerEnd){
     coolingTimerEnd=0;
-    // A completed cooler timer is an explicit stop request. Keep temperature
-    // automation from immediately restarting the cooler in the same hot room.
-    manualCoolingOverride=true;
-    setCooling("off",false);
+    if(scenarioOwns){scenarioBaselineCooling="off";scenarioBaselinePump=false;scenarioBaselineManualOverride=true;}
+    else{manualCoolingOverride=true;setCooling("off",false);}
     changed=true;
   }
   if(repeatEnabled&&repeatPhaseEnd&&now>=repeatPhaseEnd&&repeatOnSec&&repeatOffSec){
@@ -177,9 +194,15 @@ void serviceTimers(){if(scenarioBaselineValid)return;uint64_t now=nowEpoch();if(
       if(pos<baseDuration){repeatPhase=base;repeatPhaseEnd=now+(baseDuration-pos);}
       else{repeatPhase=(base=="on")?"off":"on";repeatPhaseEnd=now+(cycle-pos);}
     }
-    setCooling(repeatPhase=="on"?repeatMode:"off",false);changed=true;
+    if(scenarioOwns){
+      scenarioBaselineCooling=(repeatPhase=="on")?repeatMode:"off";
+      scenarioBaselinePump=(scenarioBaselineCooling!="off");
+      scenarioBaselineManualOverride=true;
+    }else setCooling(repeatPhase=="on"?repeatMode:"off",false);
+    changed=true;
   }
-  if(changed&&!saveRuntime()){} }
+  if(changed&&!saveRuntime())runtimeDirty=true;
+}
 void readTemperature(){
   uint32_t now=millis();if(now-lastTempRead<1000)return;lastTempRead=now;
   uint32_t mv=0;for(int i=0;i<8;i++)mv+=analogReadMilliVolts(LM35_PIN);

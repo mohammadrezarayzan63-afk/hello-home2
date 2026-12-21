@@ -1,5 +1,5 @@
-/* DELTA Smart Home v240 offline shell. Optional voice engine is fetched only on voice activation. */
-const CACHE_NAME = 'delta-shell-v273';
+/* DELTA Smart Home v274 offline shell. Optional voice engine is fetched only on voice activation. */
+const CACHE_NAME = 'delta-shell-v274';
 const BASE_PATH = new URL('.', self.location.href).pathname;
 const APP_SHELL = [BASE_PATH];
 self.addEventListener('install', event => {

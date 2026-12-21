@@ -120,10 +120,15 @@
         // Send the requested operation directly. Do not make writes depend on an unrelated state probe.
         // After an ambiguous POST failure, do not replay it on another route.
         let data;try{data=await requestDeviceAt(target.base,target.local,path,body,verb,target.timeout);}catch(e){
-          // set_light is an idempotent desired-state command. If a local fetch
-          // fails before an HTTP response, try the next route (usually HTTPS tunnel).
-          // Never replay other POSTs, or a POST that received an HTTP response.
-          const safeDesiredStateWrite=verb==='POST'&&['set_light','set_cooling','set_pump','set_light_name'].includes(body?.type);if(verb==='POST'&&(e?.status||!safeDesiredStateWrite))e.deltaWriteAttempted=true;
+          // A network failure on a cached LAN route must not strand the app.
+          // Before replaying a POST elsewhere, probe the same route with a GET:
+          // if the device still answers, the POST may have reached it and replay
+          // would be ambiguous; if the route itself is dead, fail over safely.
+          if(verb==='POST'){
+            if(Number.isInteger(e?.status)){e.deltaWriteAttempted=true;throw e;}
+            try{await requestDeviceAt(target.base,target.local,ESP_API.state,undefined,'GET',Math.min(1800,target.timeout));e.deltaWriteAttempted=true;}
+            catch(probeError){if(Number.isInteger(probeError?.status)){e.deltaWriteAttempted=true;}}
+          }
           throw e;
         }
         const discovered=String(data?.network?.tunnelUrl||'').trim();
@@ -398,6 +403,11 @@
       }
       if(!espConnected){showEspError('ارتباط با دستگاه برقرار نیست؛ فرمان ارسال نشد.','Device is offline; command not sent.');return false;}
       try{
+        if(item.type==='start_light_timer'||item.type==='start_cooling_timer'||item.type==='start_cooling_repeat'){
+          const clock=await espRequest(ESP_API.time,{epoch:Math.floor(Date.now()/1000),offsetMinutes:-new Date().getTimezoneOffset()},'POST',3500);
+          if(!clock?.ok)throw new Error('device_clock_sync_failed');
+          rawSet.call(localStorage,'sh_device_time_sync',String(Date.now()));
+        }
         const result=await espRequest(ESP_API.command,{type:item.type,...item.payload});
         if(result.ok===false||result.success===false||result.error){showEspError('دستگاه فرمان را نپذیرفت.','Device rejected the command.');return false;}
         if(isManualOverrideCommand(item.type,item.payload))clearSupersededPendingConfig(item.type,item.payload);
@@ -549,7 +559,7 @@ const defaultLightNames=['لوستر پذیرایی ۱','لوستر پذیرای
 const defaultLights=defaultLightNames.map((name,i)=>({name,on:false,module:i<2?1:i,channel:i===1?2:1}));
 let lights=defaultLights.map((v,i)=>{try{return {...v,...JSON.parse(localStorage.getItem('sh_light_'+i)||'{}')}}catch{return {...v}}});
 let applyingScenario=false;const lightStateLocalAt=Array(6).fill(0);function lightAddress(i){return {index:i,module:i<2?1:i,channel:i===1?2:1,on:!!lights[i]?.on,name:lights[i]?.name||''};}function lightTimerAddress(i){return {index:i,module:i<2?1:i,channel:i===1?2:1};}async function saveLight(i){lightStateLocalAt[i]=Date.now();try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));else localStorage.setItem('sh_light_'+i,JSON.stringify(lights[i]));}catch{};if(applyingScenario||!window.SmartHomeESP)return false;const ok=await window.SmartHomeESP.command('set_light',lightAddress(i));if(!ok){const st=await window.SmartHomeESP.refresh?.();if(st?.status?.lights?.[i]){lights[i].on=!!st.status.lights[i].on;lights[i].name=st.status.lights[i].name||lights[i].name;renderLights();}$('#lightTimerStatus').textContent='تغییر چراغ روی دستگاه تأیید نشد؛ وضعیت واقعی دستگاه بازیابی شد.';}return ok;}
-async function saveLightName(i){try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));else localStorage.setItem('sh_light_'+i,JSON.stringify(lights[i]));}catch{}if(!window.SmartHomeESP)return false;const ok=await window.SmartHomeESP.command('set_light_name',{index:i,name:lights[i].name});if(!ok){const st=await window.SmartHomeESP.refresh?.();if(st?.status?.lights?.[i])lights[i].name=st.status.lights[i].name||lights[i].name;}return ok;}
+async function saveLightName(i){const requested=String(lights[i]?.name||'').trim().slice(0,28);if(!requested)return false;try{if(window.SmartHomeESP?.cacheLocal)window.SmartHomeESP.cacheLocal('sh_light_'+i,JSON.stringify(lights[i]));else localStorage.setItem('sh_light_'+i,JSON.stringify(lights[i]));}catch{}if(!window.SmartHomeESP)return false;const ok=await window.SmartHomeESP.command('set_light_name',{index:i,name:requested});if(!ok){const st=await window.SmartHomeESP.refresh?.();if(st?.status?.lights?.[i])lights[i].name=st.status.lights[i].name||requested;showEspError('ذخیره نام چراغ روی دستگاه تأیید نشد؛ نام قبلی بازیابی شد.','Device did not confirm the light name; previous name was restored.');return false;}lights[i].name=requested;return true;}
 function openLightRenameDialog(index){
   const oldName=lights[index]?.name||'';
   const overlay=document.createElement('div');
@@ -568,7 +578,7 @@ function openLightRenameDialog(index){
   const close=()=>{if(closed)return;closed=true;input.blur();input.setAttribute('readonly','readonly');overlay.remove();};
   cancel.addEventListener('click',close);
   overlay.addEventListener('click',e=>{if(e.target===overlay)close();});
-  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');close();lights[index].name=clean.slice(0,28);await saveLightName(index);if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
+  panel.addEventListener('submit',async e=>{e.preventDefault();if(closed)return;const clean=input.value.trim();if(!clean){input.setCustomValidity(uiMessage('نام چراغ نمی‌تواند خالی باشد.','Light name cannot be empty.'));input.reportValidity();return;}save.disabled=true;save.textContent=uiMessage('در حال ذخیره…','Saving…');lights[index].name=clean.slice(0,28);const saved=await saveLightName(index);if(!saved){save.disabled=false;save.textContent=uiMessage('تلاش دوباره','Retry');return;}close();if(typeof voiceRefreshLightNameCache==='function')voiceRefreshLightNameCache();renderLights();updateScenarioLightLabels();renderScenarioCards();});
   input.addEventListener('input',()=>input.setCustomValidity(''));
   input.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();close();}});
   requestAnimationFrame(()=>{input.focus();input.select();});
@@ -710,7 +720,7 @@ $('#startLightTimer').addEventListener('click',async()=>{
  $('#startLightTimer').disabled=true;$('#lightTimerStatus').textContent=uiMessage('در حال ثبت تایمر روی دستگاه…','Saving timer on the device…');
  try{
    const ok=await window.SmartHomeESP.command('start_light_timer',{...lightTimerAddress(i),durationSec:total});
-   if(!ok){$('#lightTimerStatus').textContent=uiMessage('دستگاه تایمر را نپذیرفت؛ وضعیت چراغ تغییر نکرد. ساعت دستگاه را همگام کنید.','Device rejected the timer; light state was not changed. Sync device time.');return;}
+   if(!ok){$('#lightTimerStatus').textContent=uiMessage('ثبت تایمر ناموفق بود؛ ساعت و ارتباط دستگاه را بررسی کنید و دوباره تلاش کنید.','Device rejected the timer; light state was not changed. Sync device time.');return;}
    lightTimers[i]={end:Date.now()+total*1000,durationSec:total,pendingOff:false};persistLightTimers();lights[i].on=true;renderLights();renderLightTimers();
    $('#lightTimerStatus').textContent=window.SmartHomeESP.isConnected?.()?uiMessage(`تایمر ${lights[i].name} روی دستگاه ذخیره شد و در پایان خاموش می‌شود.`,`Timer for ${lights[i].name} was saved on the device and will switch it off at the end.`):uiMessage(`تایمر ${lights[i].name} در گوشی ذخیره شد؛ برای اجرا، صفحه برنامه باید باز باشد.`,`Timer saved on this phone; keep the app page running for execution.`);
  }finally{$('#startLightTimer').disabled=false;}
@@ -750,11 +760,11 @@ async function finishCoolingTimer(){
 }
 function showTimer(){if(!coolTimerEnd&&!coolTimerPendingOff){$('#coolTimerStatus').textContent='';return}if(coolTimerPendingOff){$('#coolTimerStatus').textContent=uiMessage('زمان تمام شد؛ در حال خاموش‌کردن کولر و حذف تایمر…','Timer expired; turning cooler OFF and clearing timer…');finishCoolingTimer();return}const remain=Math.max(0,Math.ceil((coolTimerEnd-Date.now())/1000));if(remain<=0){coolTimerPendingOff=true;$('#coolTimerStatus').textContent=uiMessage('زمان تمام شد؛ در حال خاموش‌کردن کولر…','Timer expired; turning cooler OFF…');finishCoolingTimer();return}const h=Math.floor(remain/3600),m=Math.floor(remain%3600/60),s=remain%60;$('#coolTimerStatus').textContent=uiMessage('زمان باقی‌مانده: ','Time remaining: ')+`${faDigits(String(h).padStart(2,'0'))}:${faDigits(String(m).padStart(2,'0'))}:${faDigits(String(s).padStart(2,'0'))}`;}
 if(coolTimerEnd){showTimer();coolTimerInterval=setInterval(showTimer,1000);}
-$('#startCoolTimer').addEventListener('click',async()=>{const h=Math.max(0,Math.min(23,Number($('#coolHours').value)||0)),m=Math.max(0,Math.min(59,Number($('#coolMinutes').value)||0)),sec=h*3600+m*60;if(!sec){$('#coolTimerStatus').textContent=uiMessage('مدت زمان را بیشتر از صفر وارد کنید.','Enter a duration greater than zero.');return}const mode=coolingMode==='fast'?'fast':'slow';const ok=window.SmartHomeESP?await window.SmartHomeESP.command('start_cooling_timer',{durationSec:sec,mode}):false;if(!ok){$('#coolTimerStatus').textContent='ثبت تایمر روی دستگاه تأیید نشد؛ ساعت دستگاه را همگام کنید.';return;}if(coolRepeatState){clearInterval(coolRepeatInterval);coolRepeatInterval=null;coolRepeatState=null;try{localStorage.removeItem('sh_cool_repeat')}catch{}}clearInterval(coolTimerInterval);coolTimerPendingOff=false;coolTimerRetryAt=0;coolTimerEnd=Date.now()+sec*1000;try{localStorage.setItem('sh_cool_timer',String(coolTimerEnd));}catch{};setCooling(mode);showTimer();coolTimerInterval=setInterval(showTimer,1000);$('#coolTimerStatus').textContent=window.SmartHomeESP?.isConnected?.()?uiMessage('تایمر روی دستگاه ذخیره شد؛ کولر در پایان زمان خاموش می‌شود.','Timer saved on device; cooler will turn off at the deadline.'):uiMessage('تایمر در گوشی ذخیره شد؛ برای اجرای آن صفحه برنامه باید باز باشد.','Timer saved on this phone; keep the app page running for execution.');});$('#cancelCoolTimer').addEventListener('click',async()=>{const ok=window.SmartHomeESP?await window.SmartHomeESP.command('cancel_cooling_timer',{}):false;if(!ok){$('#coolTimerStatus').textContent='لغو تایمر روی دستگاه تأیید نشد.';return;}clearInterval(coolTimerInterval);coolTimerInterval=null;coolTimerEnd=null;coolTimerPendingOff=false;try{localStorage.removeItem('sh_cool_timer')}catch{};$('#coolTimerStatus').textContent=uiMessage('تایمر لغو شد.','Timer cancelled.')});
+$('#startCoolTimer').addEventListener('click',async()=>{const h=Math.max(0,Math.min(23,Number($('#coolHours').value)||0)),m=Math.max(0,Math.min(59,Number($('#coolMinutes').value)||0)),sec=h*3600+m*60;if(!sec){$('#coolTimerStatus').textContent=uiMessage('مدت زمان را بیشتر از صفر وارد کنید.','Enter a duration greater than zero.');return}const mode=coolingMode==='fast'?'fast':'slow';const ok=window.SmartHomeESP?await window.SmartHomeESP.command('start_cooling_timer',{durationSec:sec,mode}):false;if(!ok){$('#coolTimerStatus').textContent='ثبت تایمر روی دستگاه تأیید نشد؛ ساعت و ارتباط دستگاه را بررسی کنید.';return;}if(coolRepeatState){clearInterval(coolRepeatInterval);coolRepeatInterval=null;coolRepeatState=null;try{localStorage.removeItem('sh_cool_repeat')}catch{}}clearInterval(coolTimerInterval);coolTimerPendingOff=false;coolTimerRetryAt=0;coolTimerEnd=Date.now()+sec*1000;try{localStorage.setItem('sh_cool_timer',String(coolTimerEnd));}catch{};setCooling(mode);showTimer();coolTimerInterval=setInterval(showTimer,1000);$('#coolTimerStatus').textContent=window.SmartHomeESP?.isConnected?.()?uiMessage('تایمر روی دستگاه ذخیره شد؛ کولر در پایان زمان خاموش می‌شود.','Timer saved on device; cooler will turn off at the deadline.'):uiMessage('تایمر در گوشی ذخیره شد؛ برای اجرای آن صفحه برنامه باید باز باشد.','Timer saved on this phone; keep the app page running for execution.');});$('#cancelCoolTimer').addEventListener('click',async()=>{const ok=window.SmartHomeESP?await window.SmartHomeESP.command('cancel_cooling_timer',{}):false;if(!ok){$('#coolTimerStatus').textContent='لغو تایمر روی دستگاه تأیید نشد.';return;}clearInterval(coolTimerInterval);coolTimerInterval=null;coolTimerEnd=null;coolTimerPendingOff=false;try{localStorage.removeItem('sh_cool_timer')}catch{};$('#coolTimerStatus').textContent=uiMessage('تایمر لغو شد.','Timer cancelled.')});
 // تایمر تکرارشونده کولر: روشن و خاموش در چرخه‌های مستقل و قابل تنظیم
 let coolRepeatInterval=null,coolRepeatState=null;
 function persistCoolRepeat(){try{localStorage.setItem('sh_cool_repeat',JSON.stringify(coolRepeatState))}catch{}}
-function repeatTick(){if(!coolRepeatState)return;const now=Date.now();let changed=false;let guard=0;while(now>=coolRepeatState.phaseEnd&&guard++<10000){coolRepeatState.phase=coolRepeatState.phase==='on'?'off':'on';const duration=coolRepeatState.phase==='on'?coolRepeatState.onMs:coolRepeatState.offMs;coolRepeatState.phaseEnd+=duration;changed=true;}if(changed&&!window.SmartHomeESP?.isConnected?.()){const nextMode=coolRepeatState.phase==='on'?coolRepeatState.mode:'off';window.SmartHomeESP?.command('set_cooling',{mode:nextMode,manual:true});setCooling(nextMode);}const left=Math.max(0,Math.ceil((coolRepeatState.phaseEnd-now)/1000));const h=Math.floor(left/3600),m=Math.floor(left%3600/60),sec=left%60;$('#coolRepeatStatus').textContent=uiMessage('تکرار فعال است؛ اکنون ','Repeating timer active; the cooler is currently ')+(coolRepeatState.phase==='on'?uiMessage('روشن','on'):uiMessage('خاموش','off'))+uiMessage('. تغییر وضعیت بعدی: ','. Next change in: ')+`${faDigits(String(h).padStart(2,'0'))}:${faDigits(String(m).padStart(2,'0'))}:${faDigits(String(sec).padStart(2,'0'))}`;}
+function repeatTick(){if(!coolRepeatState)return;const now=Date.now();let changed=false;let guard=0;while(now>=coolRepeatState.phaseEnd&&guard++<10000){coolRepeatState.phase=coolRepeatState.phase==='on'?'off':'on';const duration=coolRepeatState.phase==='on'?coolRepeatState.onMs:coolRepeatState.offMs;coolRepeatState.phaseEnd+=duration;changed=true;}if(changed&&!window.SmartHomeESP?.isConnected?.()){const nextMode=coolRepeatState.phase==='on'?coolRepeatState.mode:'off';/* Offline display fallback only: never send a manual command after reconnect, because it would cancel the autonomous device repeat. */setCooling(nextMode);}const left=Math.max(0,Math.ceil((coolRepeatState.phaseEnd-now)/1000));const h=Math.floor(left/3600),m=Math.floor(left%3600/60),sec=left%60;$('#coolRepeatStatus').textContent=uiMessage('تکرار فعال است؛ اکنون ','Repeating timer active; the cooler is currently ')+(coolRepeatState.phase==='on'?uiMessage('روشن','on'):uiMessage('خاموش','off'))+uiMessage('. تغییر وضعیت بعدی: ','. Next change in: ')+`${faDigits(String(h).padStart(2,'0'))}:${faDigits(String(m).padStart(2,'0'))}:${faDigits(String(sec).padStart(2,'0'))}`;}
 $('#startCoolRepeat').addEventListener('click',async()=>{const val=id=>Math.max(0,Math.min(23,Number($('#'+id).value)||0));const min=id=>Math.max(0,Math.min(59,Number($('#'+id).value)||0));const onMs=(val('coolOnHours')*3600+min('coolOnMinutes')*60)*1000,offMs=(val('coolOffHours')*3600+min('coolOffMinutes')*60)*1000;if(!onMs||!offMs){$('#coolRepeatStatus').textContent=uiMessage('مدت روشن و مدت خاموش بودن هر دو باید بیشتر از صفر باشند.','Both on-time and off-time must be greater than zero.');return}const mode=coolingMode==='fast'?'fast':'slow';const ok=window.SmartHomeESP?await window.SmartHomeESP.command('start_cooling_repeat',{onDurationSec:onMs/1000,offDurationSec:offMs/1000,mode}):false;if(!ok){$('#coolRepeatStatus').textContent='ذخیره چرخه تکرار روی دستگاه تأیید نشد.';return;}clearInterval(coolTimerInterval);coolTimerInterval=null;coolTimerEnd=null;coolTimerPendingOff=false;clearInterval(coolRepeatInterval);coolRepeatState={onMs,offMs,phase:'on',phaseEnd:Date.now()+onMs,mode};setCooling(mode);persistCoolRepeat();repeatTick();coolRepeatInterval=setInterval(repeatTick,1000);});
 $('#cancelCoolRepeat').addEventListener('click',async()=>{const ok=window.SmartHomeESP?await window.SmartHomeESP.command('cancel_cooling_repeat',{}):false;if(!ok){$('#coolRepeatStatus').textContent='لغو چرخه روی دستگاه تأیید نشد.';return;}clearInterval(coolRepeatInterval);coolRepeatInterval=null;coolRepeatState=null;try{localStorage.removeItem('sh_cool_repeat')}catch{}setCooling('off');$('#coolRepeatStatus').textContent=uiMessage('تایمر تکرارشونده لغو شد و کولر خاموش شد.','Repeating timer cancelled and cooler turned off.');});
 try{const savedRepeat=JSON.parse(localStorage.getItem('sh_cool_repeat')||'null');if(savedRepeat&&savedRepeat.onMs>0&&savedRepeat.offMs>0&&['on','off'].includes(savedRepeat.phase)&&Number.isFinite(Number(savedRepeat.phaseEnd))){coolRepeatState=savedRepeat;repeatTick();coolRepeatInterval=setInterval(repeatTick,1000)}else if(savedRepeat)localStorage.removeItem('sh_cool_repeat')}catch{}
@@ -855,10 +865,18 @@ function scenarioApplyCooling(mode){if(!['off','slow','fast'].includes(mode))ret
 async function setScenarioEnabled(id,enabled){
   const s=scenarios.find(x=>String(x.id)===String(id));if(!s)return false;
   if(!window.SmartHomeESP){$('#sceneStatus').textContent='رابط محلی برنامه آماده نیست.';return false;}
-  if(enabled){const synced=await persistScenarios();if(!synced)return false;}
-  const connected=!!window.SmartHomeESP.isConnected?.();
+  // Reconnect before syncing the scenario list. Previously an offline
+  // persistScenarios() returned true without uploading anything; sendCommand
+  // could then reconnect and issue apply_scenario against an older device list.
+  if(!window.SmartHomeESP.isConnected?.())await window.SmartHomeESP.refresh?.();
+  if(!window.SmartHomeESP.isConnected?.()){$('#sceneStatus').textContent='ارتباط با دستگاه برقرار نیست؛ سناریو اجرا نشد.';return false;}
+  const synced=await persistScenarios();if(!synced)return false;
   const ok=await window.SmartHomeESP.command(enabled?'apply_scenario':'disable_scenario',{id:String(id)});
   if(!ok){$('#sceneStatus').textContent='اجرای محلی/دستگاهی سناریو ناموفق بود؛ وضعیت ذخیره‌شده را بررسی کنید.';return false;}
+  // sendCommand may have reconnected during its own refresh; determine the
+  // transport state only after the command has been acknowledged. A stale
+  // pre-command false value used to clear visible timers after a successful run.
+  const connected=!!window.SmartHomeESP.isConnected?.();
   if(connected){
     const st=await window.SmartHomeESP.refresh?.();try{await window.SmartHomeESP.getConfig?.();const latest=JSON.parse(localStorage.getItem(scenarioStorageKey)||'[]');if(Array.isArray(latest))scenarios=latest;}catch{}
     if(st?.status?.lights)st.status.lights.forEach((l,i)=>{if(i<6&&lights[i])lights[i].on=!!l.on;});
@@ -1702,10 +1720,7 @@ try{
       }else if(typeof renderGauge==='function'){
         ambientTemp=NaN;rawRemove.call(localStorage,'sh_ambient_temp');rawRemove.call(localStorage,'sh_ambient_temp_at');renderGauge();
       }
-      if(status.scenarioOwnsOutputs===true){
-        for(let i=0;i<6;i++){lightTimerGeneration[i]++;delete lightTimers[i];delete lightTimerRetryAt[i];}
-        persistLightTimers();renderLightTimers();
-      }
+      // Scenario ownership masks outputs; it must not erase device countdowns.
       if(status.lightTimers){
         const deviceTimers={...status.lightTimers};
         // A weekly schedule owns its lamp while active. Remove any stale phone
@@ -1727,7 +1742,7 @@ try{
   // Stable module boundaries for future maintenance and firmware integration.
   // UI components use these services instead of creating their own network paths.
   window.DeltaSmartHome=Object.freeze({
-    version:269,
+    version:274,
     modules:Object.freeze({
       device:Object.freeze({request:espRequest,command:sendCommand,refresh:()=>window.SmartHomeESP.refresh(),isConnected:()=>espConnected,getState:()=>lastState,flushConfig:key=>window.SmartHomeESP.flushConfig(key)}),
       lighting:Object.freeze({getAll:()=>lights.map(x=>({...x})),set:(index,on)=>{if(!Number.isInteger(index)||index<0||index>=lights.length||typeof on!=='boolean')return false;voiceSetLight(index,on);return true;}}),

@@ -130,7 +130,9 @@ bool saveLightConfig(int i){
   String key="sh_light_"+String(i);bool had=configStore.containsKey(key);String old=getConfigString(key);
   if(!configStoreCanFit(key,raw))return false;
   configStore[key]=raw;
-  if(!configStore.overflowed())return true;
+  // Re-adding a light record must also clear an older deletion tombstone;
+  // otherwise browser/device reconciliation can treat a renamed light as stale.
+  if(!configStore.overflowed()&&clearConfigKeyTombstone(key))return true;
   restoreConfigStoreKey(key,had,old);return false;
 }
 

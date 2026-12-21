@@ -364,8 +364,9 @@ bool applyScenarioById(const String& id,bool enable){
     scenarioBaselineValid=false;scenarioBaselineManualOverride=false;scenarioBaselinePump=false;activeScenarioId="";
     manualCoolingOverride=oldBaseManual;pumpOn=(coolingMode!="off")?true:oldBasePump;
   }
-  // Scenarios temporarily own the outputs. Keep countdowns, weekly schedules,
-  // and temperature automation stored; their engines pause while scenarioBaselineValid.
+  // Scenarios temporarily own the outputs. Countdown deadlines continue to
+  // advance against the saved baseline; weekly schedules and temperature
+  // automation remain stored and resume when scenario ownership ends.
   configStore["sh_scenarios_v2"]=next;
   if(!saveRuntime()){
     for(int i=0;i<8;i++){lightOn[i]=oldLights[i];lightTimerEnd[i]=oldLightTimers[i];scenarioBaselineLights[i]=oldBaseLights[i];scheduleLightState[i]=oldScheduleLights[i];scheduleLightOverride[i]=oldScheduleOverrides[i];}
@@ -387,9 +388,15 @@ void handleCommand(){
     int i=q["index"]|-1;String candidate=q["name"]|"";candidate.trim();
     if(i>=0&&i<LIGHT_COUNT&&candidate.length()>0&&candidate.length()<=28){
       String oldName=lightName[i];String key="sh_light_"+String(i),oldRaw=getConfigString(key);bool had=configStore.containsKey(key);
-      lightName[i]=candidate;saveLightConfig(i);
-      if(saveRuntime())ok=true;
-      else{lightName[i]=oldName;restoreConfigStoreKey(key,had,oldRaw);saveConfigStore();saveRuntime();}
+      lightName[i]=candidate;
+      // Do not acknowledge a rename unless both the per-light configuration
+      // record and the runtime snapshot (the boot-time source of truth) commit.
+      if(saveLightConfig(i)&&saveRuntime())ok=true;
+      else{
+        lightName[i]=oldName;restoreConfigStoreKey(key,had,oldRaw);
+        saveConfigStore();saveRuntime();
+        server.send(507,"application/json","{\"ok\":false,\"error\":\"light_name_save_failed\"}");return;
+      }
     }
   }
   else if(type=="set_light"){
